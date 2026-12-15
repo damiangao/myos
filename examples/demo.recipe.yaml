@@ -1,0 +1,30 @@
+recipe: 1
+id: demo
+description: L01-L03 用的假 recipe，证明调度与事件流，不证明模型能力
+
+harness:
+  tier: strong
+
+state:
+  name:  { type: text }
+  shout: { type: text }
+  final: { type: text }
+
+nodes:
+  - id: echo
+    uses: test.echo@1
+    with:
+      value: "${name}"
+    outputs: [shout]
+
+  - id: upper
+    uses: test.upper@1
+    with:
+      value: "${shout}"
+    outputs: [final]
+
+asserts:
+  rubric: demo-check@1
+
+out:
+  final: "${final}"

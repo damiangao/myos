@@ -1,0 +1,45 @@
+{
+  "name": "myos",
+  "version": "0.1.0",
+  "description": "让一个人做过的事，变成会自己变好的做法",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "myos": "./src/cli.ts"
+  },
+  "scripts": {
+    "test": "node --test 'spec/*.test.ts' 'tests/unit/*.test.ts'",
+    "test:unit": "node --test tests/unit/*.test.ts",
+    "test:spec": "node --test spec/*.test.ts",
+    "test:e2e": "node tests/e2e/coverage.ts",
+    "test:integration": "node --test 'tests/integration/*.test.ts'",
+    "spec:list": "node scripts/spec-list.mjs",
+    "spec:verify": "node scripts/spec-verify.mjs",
+    "typecheck": "tsc --noEmit",
+    "check": "node --check src/cli.ts",
+    "check:comments": "node scripts/check-comments-en.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2",
+    "yaml": "^2.9.1"
+  },
+  "dependencies": {
+    "@earendil-works/chord": "^1.8.0",
+    "@earendil-works/pi-ai": "^1.9.0",
+    "@earendil-works/pi-coding-agent": "^1.9.0",
+    "@earendil-works/pi-durable": "^1.9.0",
+    "@earendil-works/pi-tui": "^1.9.0",
+    "undici": "^8.12.4"
+  },
+  "files": [
+    [
+      "src",
+      "profiles",
+      "docs"
+    ]
+  ]
+}

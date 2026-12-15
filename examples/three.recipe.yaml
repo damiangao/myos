@@ -1,0 +1,24 @@
+recipe: 1
+id: three
+description: 三节点 recipe，用于 L03 验收（调度顺序 + 事件流）
+harness: { tier: weak }
+state:
+  seed:  { type: text }
+  loud:  { type: text }
+  final: { type: text }
+  done:  { type: text }
+nodes:
+  - id: a
+    uses: test.echo@1
+    with: { value: "${seed}" }
+    outputs: [loud]
+  - id: b
+    uses: test.upper@1
+    with: { value: "${loud}" }
+    outputs: [final]
+  - id: c
+    uses: test.echo@1
+    with: { value: "done:${final}" }
+    outputs: [done]
+asserts: { rubric: demo-check@1 }
+out: { final: "${done}" }

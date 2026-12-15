@@ -1,0 +1,26 @@
+evalset: 1
+id: req-design
+version: 1
+rubric: delivery-check@1
+holdout: [c09, c10]
+cases:
+  - id: c01
+    input: 客户说审核不给过，我看是 ark_content_moderation。加一个审核失败的重试与提示。
+  - id: c02
+    input: 用户那边希望我们帮忙维护余额账号和密码，他那边有个 excel。
+  - id: c03
+    input: orbit 直接给客户 exe，防止客户白嫖，要做保活之类的设计。
+  - id: c04
+    input: orbit 的 pv uv 现在没有，设计一下统计，目的按调用量算钱。
+  - id: c05
+    input: 用量页加搜索和分页，现在翻不动。
+  - id: c06
+    input: 酒店列表页偶发空白，需要排查并修。
+  - id: c07
+    input: 加一个导出 CSV 功能，给运营用。
+  - id: c08
+    input: 账号池的最近核对时间要改成最近下单时间。
+  - id: c09
+    input: 客户要求 SOP：下单失败自动转人工客服，3 分钟无回复就报警。
+  - id: c10
+    input: 迁移到新库，需要兼容旧数据。
