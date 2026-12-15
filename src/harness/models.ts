@@ -55,8 +55,13 @@ function relayModel(ref: ModelRef) {
     .find(Boolean) as any;
 
   const anthropic = ref.protocol === 'anthropic' || fromCatalog?.api === 'anthropic-messages';
+  // Unknown relay IDs must not inherit the SDK's generic effort list.
+  const allowed = new Set(ref.thinkingLevels ?? []);
+  allowed.add(ref.thinking ?? 'off');
+  const levels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
   const base = fromCatalog ?? {
-    reasoning: true,
+    reasoning: levels.some(l => l !== 'off' && allowed.has(l)),
+    thinkingLevelMap: Object.fromEntries(levels.map(l => [l, allowed.has(l) ? (l === 'off' ? undefined : l) : null])),
     input: ['text'],
     output: ['text'],
     contextWindow: 200_000,
@@ -110,6 +115,9 @@ export function explainUnavailable(models: Models, provider: string): string | u
 }
 
 export function buildModels(profile: Profile): Models {
+  // buildModels is a library function: it must never touch the global fetch
+  // dispatcher. Env-proxy setup is owned by the standalone CLI entry
+  // (configureCliProxy in src/cli.ts), so embedders keep their own dispatcher.
   const missing = new Map<string, string>();
   const refs0 = allRefs(profile);
   const keys = new Map<string, string>();
@@ -146,7 +154,26 @@ export function buildModels(profile: Profile): Models {
       continue;
     }
     const anthropic = ref.protocol === 'anthropic';
-    const uniqueModels = [...new Map(group.map((r) => [r.model, relayModel(r)])).values()];
+    const byModel = new Map<string, ModelRef>();
+    for (const entry of group) {
+      const prior = byModel.get(entry.model);
+      if (prior?.thinkingLevels && entry.thinkingLevels) {
+        const canonical = (levels: string[]) => [...new Set(levels)].sort().join(',');
+        if (canonical(prior.thinkingLevels) !== canonical(entry.thinkingLevels)) {
+          throw new Error('同一模型的 thinkingLevels 配置冲突：' + id + '/' + entry.model);
+        }
+      }
+      if (!prior || (!prior.thinkingLevels && entry.thinkingLevels)) byModel.set(entry.model, entry);
+    }
+    const uniqueModels = [...byModel.values()].map(entry => {
+      const aliases = group.filter(r => r.model === entry.model);
+      const defaults = aliases.map(r => r.thinking ?? 'off');
+      // An omitted thinking is implicit off, not "no requirement": a [high]-only model would clamp off up to high.
+      if (entry.thinkingLevels && aliases.some(r => !entry.thinkingLevels!.includes(r.thinking ?? 'off'))) {
+        throw new Error('同一模型的 thinkingLevels 配置冲突：' + id + '/' + entry.model);
+      }
+      return relayModel({ ...entry, thinkingLevels: entry.thinkingLevels ?? defaults });
+    });
     const provider = createProvider({
       id,
       name: id,

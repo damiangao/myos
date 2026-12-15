@@ -94,6 +94,59 @@ function writeIndex(home: string, idx: SessionIndex): void {
   writeFileSync(indexPath(home), JSON.stringify(idx, null, 2));
 }
 
+/**
+ * Verifiable parent-child attribution for a delegate child conversation.
+ * Kept in its own file (delegates.json), never in sessions.json: a child is
+ * not an ordinary session, so listSessions/listSessionInfo must not see it.
+ * Written after the child conversation exists but before it is submitted,
+ * so a crash before submit leaves no unfinished work, and a crash after
+ * submit leaves a record recovery can verify against sessions.json
+ * (parent session id must map to the recorded parent conversation id).
+ */
+export interface DelegateRecord {
+  /** durable conversation number of the delegate child */
+  childConvId: number;
+  /** public id of the parent session */
+  parentSessionId: string;
+  /** durable conversation number of the parent, for verification */
+  parentConvId: number;
+  createdAt: number;
+}
+
+interface DelegateIndex {
+  version: 1;
+  delegates: DelegateRecord[];
+}
+
+function delegateIndexPath(home: string): string {
+  return join(home, 'harness', 'delegates.json');
+}
+
+/** All persisted delegate attributions; a missing/corrupt index reads as empty (its children then stay unknown and block). */
+export function readDelegates(home: string): DelegateRecord[] {
+  const f = delegateIndexPath(home);
+  if (!existsSync(f)) return [];
+  try {
+    const raw = JSON.parse(readFileSync(f, 'utf8')) as DelegateIndex;
+    return Array.isArray(raw.delegates) ? raw.delegates : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Record (or replace) the attribution for one child conversation. Must run before the child is submitted. */
+export function recordDelegate(home: string, rec: Omit<DelegateRecord, 'createdAt'> & { createdAt?: number }): DelegateRecord {
+  const full: DelegateRecord = { createdAt: Date.now(), ...rec };
+  const delegates = [...readDelegates(home).filter((d) => Number(d.childConvId) !== Number(full.childConvId)), full];
+  mkdirSync(join(home, 'harness'), { recursive: true });
+  writeFileSync(delegateIndexPath(home), JSON.stringify({ version: 1, delegates } satisfies DelegateIndex, null, 2));
+  return full;
+}
+
+export function findDelegate(home: string, childConvId: number): DelegateRecord | undefined {
+  return readDelegates(home).find((d) => Number(d.childConvId) === Number(childConvId));
+}
+
 /** Record a session (the id comes from the caller, convId from durable) */
 export function recordSession(home: string, rec: Omit<SessionRecord, 'createdAt'> & { createdAt?: number }): SessionRecord {
   const idx = readIndex(home);
@@ -105,6 +158,18 @@ export function recordSession(home: string, rec: Omit<SessionRecord, 'createdAt'
 
 export function findSession(home: string, id: string): SessionRecord | undefined {
   return readIndex(home).sessions.find((s) => s.id === id);
+}
+
+/**
+ * The unique public session owning a durable conversation, if exactly one does.
+ * A delegate replay runs under whichever session opened the shared store (an
+ * authorized cross-session recovery opens B and resumes A's tool call), so the
+ * parent is resolved from the tool api's conversation id, never from the
+ * session that happens to be open. Zero or several matches are unknown.
+ */
+export function findSessionByConvId(home: string, convId: number): SessionRecord | undefined {
+  const matches = readIndex(home).sessions.filter((s) => Number(s.convId) === Number(convId));
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 /** Legacy layout: one sqlite file per session. Still readable, for sessions created before the upgrade */
@@ -149,8 +214,21 @@ export function getSessionName(home: string, id: string): string | undefined {
   try { return JSON.parse(readFileSync(f, 'utf8')).name; } catch { return undefined; }
 }
 
+/**
+ * Display text for a task_input preview (session list, `myos ls`).
+ * `/init` hands the model a long internal prompt, but the user only ever
+ * typed `/init`: previews (and any pre-fix event streams that still carry
+ * the expanded prompt) must show the command, never the internal text.
+ */
+export function taskInputPreview(text: unknown): string {
+  const s = String(text ?? '');
+  return s.startsWith('请为当前仓库写一份 AGENTS.md') ? '/init' : s;
+}
+
 export interface SessionSummary {
   id: string;
+  /** Parent session id, when this session was forked or cloned from another */
+  parent?: string;
   /** Name given by the user (/name) */
   name?: string;
   /** The session's first prompt (a task_input in the event stream) */
@@ -169,7 +247,7 @@ export function sessionSummaries(home: string): SessionSummary[] {
   const dir = join(home, 'events');
   const byId = new Map<string, SessionSummary>();
   for (const s of listSessionInfo(home)) {
-    byId.set(s.id, { id: s.id, name: getSessionName(home, s.id), lastUsedAt: s.mtimeMs, runs: 0 });
+    byId.set(s.id, { id: s.id, parent: findSession(home, s.id)?.parent, name: getSessionName(home, s.id), lastUsedAt: s.mtimeMs, runs: 0 });
   }
   if (existsSync(dir)) {
     for (const f of readdirSync(dir).filter((x) => x.endsWith('.jsonl'))) {
@@ -185,7 +263,7 @@ export function sessionSummaries(home: string): SessionSummary[] {
           sessionId = e.payload?.session;
           if (e.ts) lastTs = Math.max(lastTs, Date.parse(e.ts) || 0);
         } else if (e.type === 'judgment.recorded' && e.payload?.kind === 'task_input' && !firstText) {
-          firstText = String(e.payload.text ?? '').slice(0, 80);
+          firstText = taskInputPreview(e.payload.text).slice(0, 80);
         }
       }
       if (!sessionId) continue;
@@ -273,7 +351,7 @@ export function listProjects(base?: string): ProjectInfo[] {
         id: f.replace(/\.jsonl$/, ''),
         ts: String(started?.ts ?? '').slice(0, 19),
         status: String(fin?.payload?.status ?? '?'),
-        input: String(task?.payload?.text ?? '').slice(0, 60),
+        input: taskInputPreview(task?.payload?.text).slice(0, 60),
       };
     }
     out.push({ slug, home, runs: files.length, lastRun: last });

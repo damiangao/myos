@@ -70,6 +70,113 @@ test('toolEventsFrom keeps order and pairing for empty-text results', async () =
   assert.equal(ev[3]!.kind === 'result' && ev[3]!.isError, true);
 });
 
+// A call binds only the purpose sentence in its own message: a neighbour
+// round's sentence never attaches, and a purposeless call stays bare.
+test('toolEventsFrom binds purpose only from the same message', async () => {
+  const { toolEventsFrom } = await import('../../src/harness/transcript.ts');
+  const entries = [
+    { id: 'e1', model: [{ role: 'assistant', content: [{ type: 'text', text: '【目的】核对配置来源' }, { type: 'toolCall', id: 'c1', name: 'read', arguments: { path: 'a' } }] }] },
+    { id: 'e2', model: [{ role: 'toolResult', toolCallId: 'c1', toolName: 'read', isError: false, content: [{ type: 'text', text: 'ok' }] }] },
+    { id: 'e3', model: [{ role: 'assistant', content: [{ type: 'toolCall', id: 'c2', name: 'read', arguments: { path: 'b' } }] }] },
+    { id: 'e4', model: [{ role: 'toolResult', toolCallId: 'c2', toolName: 'read', isError: false, content: [{ type: 'text', text: 'ok' }] }] },
+  ];
+  const calls = toolEventsFrom(entries).filter((e) => e.kind === 'call');
+  assert.equal(calls[0]?.kind === 'call' && calls[0].purpose, '核对配置来源');
+  assert.equal(calls[1]?.kind === 'call' && calls[1].purpose, undefined, 'a neighbouring round purpose must not attach');
+});
+
+// With an oldest-first transcript the boundary is the last entry BEFORE this turn:
+// only entries after it belong to this turn. Collecting entries before it would
+// re-observe every previous turn's tools under the new run and miss this turn's results.
+test('toolEventsFrom with a boundary takes only this turn entries (oldest-first)', async () => {
+  const { toolEventsFrom } = await import('../../src/harness/transcript.ts');
+  const entries = [
+    { id: 'e1', model: [{ role: 'assistant', content: [{ type: 'toolCall', id: 'c1', name: 'read', arguments: { path: 'a' } }] }] },
+    { id: 'e2', model: [{ role: 'toolResult', toolCallId: 'c1', toolName: 'read', isError: false, content: [{ type: 'text', text: 'old' }] }] },
+    { id: 'e3', model: [{ role: 'assistant', content: [{ type: 'text', text: 'first done' }] }] },
+    { id: 'e4', model: [{ role: 'assistant', content: [{ type: 'toolCall', id: 'c2', name: 'grep', arguments: { pattern: 'x' } }] }] },
+    { id: 'e5', model: [{ role: 'toolResult', toolCallId: 'c2', toolName: 'grep', isError: false, content: [{ type: 'text', text: 'new' }] }] },
+  ];
+  const ev = toolEventsFrom(entries, 'e3');
+  assert.deepEqual(ev.map((e) => [e.kind, e.callId]), [['call', 'c2'], ['result', 'c2']], 'only the post-boundary call and its result, in order');
+  assert.deepEqual(toolEventsFrom(entries, 'e5'), [], 'a boundary at the newest entry means this turn used no tools');
+  // A missing boundary is unknown, not an empty session: nothing is
+  // attributed, so previous turns' tools are never re-observed under a
+  // new run. Only a positively empty session (no boundary at all) collects all.
+  assert.deepEqual(toolEventsFrom(entries, 'missing'), [], 'a boundary that is not in the list attributes nothing');
+  assert.deepEqual(toolEventsFrom(entries).map((e) => [e.kind, e.callId]), [['call', 'c1'], ['result', 'c1'], ['call', 'c2'], ['result', 'c2']], 'an empty session (no boundary) collects all of its entries');
+  assert.deepEqual(toolEventsFrom([], 'missing'), [], 'no entries and a missing boundary is still unknown, not empty');
+});
+
+// Same unknown-boundary rule for the newest-first helpers: a boundary that
+// is not in the list attributes nothing; no boundary means an empty session.
+test('toolCallsFrom/toolResultsFrom: missing boundary attributes nothing, no boundary collects all', async () => {
+  const { toolCallsFrom, toolResultsFrom } = await import('../../src/harness/transcript.ts');
+  const entries = [entry('e2', ['grep']), entry('e1', ['read'])];
+  assert.deepEqual(toolCallsFrom(entries, 'missing'), []);
+  assert.deepEqual(toolNamesOf(toolCallsFrom(entries)), ['read', 'grep']);
+  const results = [{ id: 'e1', model: [{ role: 'toolResult', toolName: 'read', isError: false, content: [{ type: 'text', text: 'x' }] }] }];
+  assert.deepEqual(toolResultsFrom(results, 'missing'), []);
+  assert.equal(toolResultsFrom(results).length, 1);
+});
+
+// Fast tool rounds lose their live partial, so the committed public text
+// must be re-derived from the full message, once per round, with the
+// purpose line stripped and thinking never read.
+test('toolEventsFrom carries public progress once per round for missed live text', async () => {
+  const { toolEventsFrom } = await import('../../src/harness/transcript.ts');
+  const entries = [
+    {
+      id: 'e1',
+      model: [{
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'private reasoning must never surface' },
+          { type: 'text', text: '已确认前两份配置一致。\n【目的】核对第三份配置' },
+          { type: 'toolCall', id: 'c1', name: 'read', arguments: { path: 'c' } },
+          { type: 'toolCall', id: 'c2', name: 'read', arguments: { path: 'd' } },
+        ],
+      }],
+    },
+  ];
+  const calls = toolEventsFrom(entries).filter((e) => e.kind === 'call');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0]?.kind === 'call' && calls[0].progress, '已确认前两份配置一致。');
+  assert.equal(calls[0]?.kind === 'call' && calls[0].purpose, '核对第三份配置');
+  assert.equal(calls[1]?.kind === 'call' && calls[1].progress, undefined, 'parallel calls of one round must not repeat the public text');
+  assert.ok(!JSON.stringify(calls).includes('private reasoning'));
+  assert.ok(!JSON.stringify(calls).includes('【目的】'));
+});
+
+// Anonymous calls carry no call id, so the entry watch and the final
+// rescan can only recognise them by their stable source position.
+// Both sources must agree on the key, and same-name calls in distinct
+// positions must stay distinct.
+test('toolEventsFrom source keys match the live entry watch and stay distinct per block', async () => {
+  const { toolEventsFrom } = await import('../../src/harness/transcript.ts');
+  const { liveEntryToolEvents } = await import('../../src/harness/stream.ts');
+  const entries = [
+    {
+      id: 'e1',
+      model: [{
+        role: 'assistant',
+        content: [
+          { type: 'toolCall', name: 'read', arguments: { path: 'same' } },
+          { type: 'toolCall', name: 'read', arguments: { path: 'same' } },
+        ],
+      }],
+    },
+  ];
+  const rescan = toolEventsFrom(entries).filter((e) => e.kind === 'call');
+  const live = liveEntryToolEvents(entries).filter((e) => e.kind === 'call');
+  assert.equal(rescan.length, 2);
+  assert.equal(live.length, 2);
+  assert.deepEqual(rescan.map((e) => e.kind === 'call' ? e.sourceKey : undefined), ['e1:0:0', 'e1:0:1']);
+  assert.deepEqual(live.map((e) => e.kind === 'call' ? e.sourceKey : undefined), ['e1:0:0', 'e1:0:1'], 'both sources name the same call by the same key');
+  assert.notEqual(rescan[0]?.kind === 'call' && rescan[0].sourceKey, rescan[1]?.kind === 'call' && rescan[1].sourceKey, 'identical same-name anonymous calls remain distinct');
+  assert.ok(rescan.every((e) => e.kind === 'call' && e.callId === undefined), 'these calls carry no call id');
+});
+
 // Byte size, not character count, decides inline vs blob (1000 Chinese characters = 3000 bytes).
 test('tool result byte threshold counts UTF-8 bytes', async () => {
   const { toolResultBytes } = await import('../../src/harness/transcript.ts');

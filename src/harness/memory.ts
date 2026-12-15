@@ -18,7 +18,7 @@ export interface MemoryRecall {
 
 export interface MemoryProvider {
   readonly name: string;
-  recall(query: string, limit: number, timeoutMs?: number): Promise<MemoryRecall>;
+  recall(query: string, limit: number, timeoutMs?: number, signal?: AbortSignal): Promise<MemoryRecall>;
 }
 
 export const BUDGET = {
@@ -68,9 +68,10 @@ export class OpenVikingMemory implements MemoryProvider {
   private readonly bin: string;
   constructor(bin = 'ov') { this.bin = bin; }
 
-  async recall(query: string, limit = BUDGET.maxEntries, timeoutMs = 20_000): Promise<MemoryRecall> {
+  async recall(query: string, limit = BUDGET.maxEntries, timeoutMs = 20_000, signal?: AbortSignal): Promise<MemoryRecall> {
     return new Promise((resolve) => {
-      execFile(this.bin, ['find', '-n', String(limit), '--context-type', 'memory', '-t', String(BUDGET.minScore), query], { timeout: timeoutMs, maxBuffer: 1 << 20 },
+      // The signal kills the child process, so an abort does not leave a recall running past Ctrl-C.
+      execFile(this.bin, ['find', '-n', String(limit), '--context-type', 'memory', '-t', String(BUDGET.minScore), query], { timeout: timeoutMs, maxBuffer: 1 << 20, ...(signal ? { signal } : {}) },
         (err, stdout) => {
           if (err) return resolve(EMPTY(err.message.slice(0, 200)));
           // Filter again on the client: some backends ignore the CLI threshold

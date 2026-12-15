@@ -16,6 +16,8 @@ export interface ModelRef {
   contextWindow?: number;
   /** Extra body fields merged into every request (e.g. OpenRouter `provider` routing); OpenAI-compatible only */
   samplingParams?: Record<string, unknown>;
+  /** Allowed request levels for a relay model absent from the SDK catalog. */
+  thinkingLevels?: NonNullable<ModelRef['thinking']>[];
   /** Default thinking level for new sessions; defaults to off. Existing sessions keep their own */
   thinking?: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 }

@@ -27,13 +27,14 @@ export interface SlashContext {
   template?: (name: string, args: string) => Promise<string | undefined>;
   /** `/skill:<name>`: returns a prompt built from the skill body, or undefined when unknown */
   skillAsCommand?: (name: string, args: string) => Promise<string | undefined>;
-  ask: (text: string) => Promise<void>;
+  /** Ask the model. `display` is what the transcript shows as the user line (e.g. /init); text is the model prompt. */
+  ask: (text: string, display?: string) => Promise<void>;
   exit: () => Promise<void>;
   state: () => void;
   help: () => void;
   note: (text: string) => void;
   newSession: () => Promise<void>;
-  resume: (n: number) => Promise<void>;
+  resume: (n?: string) => Promise<void>;
   model: (name?: string) => Promise<void>;
   thinking: (level?: string) => Promise<void>;
   trust: () => Promise<void>;
@@ -46,8 +47,6 @@ export interface SlashContext {
   btw: (question: string) => Promise<string>;
   name: (name?: string) => Promise<string>;
   session: () => Promise<string>;
-  settings: () => Promise<string>;
-  hotkeys: () => Promise<string>;
   compact: (instructions?: string) => Promise<string>;
   copy: () => Promise<string>;
   export: (dir?: string) => Promise<string>;
@@ -66,7 +65,7 @@ export const HELP = `命令：
   /btw <问题>      旁问：用当前上下文回答，不写进历史
   /name [名字]     给会话起名 / 查看当前名字
   /session         会话信息与统计（模型、上下文、累计用量）
-  /settings        看当前设置（只读，改文件后 /reload）
+  /settings        全屏下修改 weak / strong 默认模型与思考档位，纯文本模式查看设置
   /hotkeys         看快捷键
   /compact [指令]  手动压缩上下文
   /copy            复制最后一条回答
@@ -107,7 +106,7 @@ export async function handleSlash(input: string, c: SlashContext): Promise<boole
     case 'compact': await c.compact(rest.join(' ').trim() || undefined); return true;
     case 'copy': await c.copy(); return true;
     case 'export': await c.export(rest[0]); return true;
-    case 'init': await c.ask(INIT_PROMPT); return true;
+    case 'init': await c.ask(INIT_PROMPT, '/init'); return true;
     case 'state': c.state(); return true;
     case 'exit':
     case 'q': await c.exit(); return true;

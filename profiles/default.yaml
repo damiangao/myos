@@ -1,6 +1,6 @@
 # 设备/预算相关的模型映射。recipe 里只写 tier，不写模型（spec/recipe-format.md §4）。
 #
-# 角色约定（2026-12-12；weak 改为 Muse Ember 1.1 low）：
+# 角色约定（weak 和 muse 默认使用付费 Ember max）：
 #   计划 / 判断类节点 → strong（gpt-6.3-astra，272K 封顶）
 #   干活类节点       → weak（meta/muse-ember:floor，OpenRouter 付费 1.1）
 #   打分             → judge（gpt-6.3-astra low；用户 2026-12-12 明确改用，接受同族自偏置）
@@ -15,7 +15,8 @@ tiers:
     protocol: openai
     baseUrl: https://openrouter.ai/api/v1
     contextWindow: 1048576
-    thinking: low          # Muse Ember 1.1 付费 floor 路由，低档做日常默认
+    thinking: max
+    thinkingLevels: [off, low, medium, high, max]
   strong:
     provider: nexus-codex
     model: gpt-6.3-astra
@@ -24,6 +25,7 @@ tiers:
     apiKeyEnv: MYOS_NEXUS_KEY
     contextWindow: 272000    # 与 sol 同分档：超过 272K 按高档计价，必须卡在档内（用户确认 astra 同为 272K 分档）
     thinking: low            # astra low 已实测与 sol low 同等正确（fix/review 两题），比 sol high 更快更省
+    thinkingLevels: [off, low, medium, high]
   local: null                          # 暂无本地端点；装了 Ollama 再填
 
 judge:
@@ -34,6 +36,7 @@ judge:
   apiKeyEnv: MYOS_NEXUS_KEY
   contextWindow: 272000
   thinking: low            # 与消费端共用同一模型；低档保证 judge 回复仍保持结构化与可控成本
+  thinkingLevels: [off, low, medium, high]
   # 注意：此选择与 judge 异族原则冲突，validateProfile 会发出 judge-family 警告而不再阻止启动。
   # 评测读数需结合 Opus 校准档复核，不能把同模型分数当作无偏测量。
 
@@ -62,7 +65,8 @@ models:
     protocol: openai
     baseUrl: https://openrouter.ai/api/v1
     contextWindow: 1048576
-    thinking: low
+    thinking: max
+    thinkingLevels: [off, low, medium, high, max]
   # astra 就是 strong 档本身，不再重复声明；weak 与 muse 是同一模型，注册时按 model id 去重。
 
 # 为什么 judge 必须换族：judge 偏爱自己的输出。若 judge 与某档同族，

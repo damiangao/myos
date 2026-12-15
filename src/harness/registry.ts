@@ -2,11 +2,13 @@
  * Assembly point for the L2 policy layer (spec/harness.md §1).
  * Everything we can change about the harness enters here: prompt sections, tool set, permission hooks.
  */
-import { createRegistry, defineExtension, section, hook, ToolTask, type Registry } from '@earendil-works/pi-durable';
+import { createRegistry, defineExtension, section, hook, GenerationTask, ToolTask, type Registry } from '@earendil-works/pi-durable';
+import { normalizeRegionFailureMessage } from './region.ts';
 import { createBashTool, createEditTool, createReadTool, createWriteTool } from '@earendil-works/pi-durable/tools';
 import { discoverSkills, renderSkillList, createSkillTool } from './skills.ts';
 import { createSearchTools } from './tools-search.ts';
 import { loadExtensions } from './extensions.ts';
+import { purposeOf, publicProgressOf } from './stream.ts';
 
 export interface HarnessPolicy {
   /** Extra system prompt from a recipe (rendered in sections so only changed parts are resent, preserving the prompt cache) */
@@ -47,6 +49,76 @@ export const DEFAULT_DENY_SHELL = [
 
 const segmentsOf = (cmd: string) => cmd.split(/\n|&&|\|\||;|\|/).map((s) => s.trim()).filter(Boolean);
 
+/**
+ * Public purpose rule: one human sentence per tool round, as public text.
+ * The UI groups tool activity by this sentence only; without it, tool
+ * names and paths must never be dressed up as purposes. Between rounds,
+ * one ordinary sentence may report what was just learned or what comes
+ * next, so progress stays public without repeating the purpose line.
+ */
+export const PURPOSE_RULE = [
+  '工具轮公开目的：每次调用工具前，先用一行公开文本写 `【目的】一句简短人话`（例如 `【目的】排查旧会话为什么继承了旧档位`）。',
+  '这行只说这个小任务在干嘛，用自然语言描述任务本身，不要写成工具清单：禁止输出 `【目的】read 正在读取 A.txt、B.txt、C.txt` 这样的工具名与文件列表，也不要把文件路径、参数或推理过程写进来，不要超过 30 字。',
+  '同一目的连续调用时重复完全相同的句子；换目的时另起一轮并改写。',
+  '轮与轮之间有值得用户知道的新发现、结论或下一步时，可用一句普通公开文本说明结果或下一步（不带标记，不重复目的句）；没有新信息时不补话，避免刷屏。',
+  '没有工具调用时，不要输出这一行。',
+].join('');
+
+/** Public purpose bindings keyed by conversation and tool call id. */
+export type PurposeBindings = Map<string, string>;
+/** Public progress bindings keyed the same way as purpose bindings. */
+export type ProgressBindings = Map<string, string>;
+
+/** Stable lookup key for one tool call's public purpose. */
+export function purposeBindingKey(conversationId: unknown, callId: string): string {
+  return `${String(conversationId)}:${callId}`;
+}
+
+/**
+ * Effective purpose for a tool call the live watch reported.
+ *
+ * The complete response's per-call binding is authoritative, including
+ * "no compliant purpose" (absence): a fragment cached from the live
+ * partial must never fill in for a call whose binding is missing. That
+ * fragment can belong to an earlier generation (a throttled watch can
+ * skip the empty frame that separates rounds), or to a sentence that
+ * grew past the length limit after the fragment streamed; in both
+ * cases the call must show as purposeless, never as the stale text.
+ * Only a call the watch reported without a call id cannot be bound at
+ * all and keeps the watch's own judgment.
+ */
+export function effectiveToolPurpose(
+  callId: string | undefined,
+  watchPurpose: string | undefined,
+  boundPurpose: string | undefined,
+): string | undefined {
+  return callId ? boundPurpose : watchPurpose;
+}
+
+/**
+ * Bind the public purpose of one successful tool round to its call ids.
+ * Only text blocks count; thinking blocks are never read. A round with
+ * no compliant purpose or no tool calls binds nothing. When a progress
+ * map is given, the round's purpose-stripped public text is bound too,
+ * even without a compliant purpose, so a fast round whose live partial
+ * never committed still shows its public sentence once.
+ */
+export function bindPurposes(message: any, conversationId: unknown, bindings: PurposeBindings, progressBindings?: ProgressBindings): void {
+  if (message?.stopReason !== 'toolUse' || !Array.isArray(message.content)) return;
+  const calls = message.content.filter((block: any) => block?.type === 'toolCall' && typeof block.id === 'string');
+  if (!calls.length) return;
+  const text = message.content
+    .filter((block: any) => block?.type === 'text')
+    .map((block: any) => typeof block.text === 'string' ? block.text : '')
+    .join('');
+  const purpose = purposeOf(text);
+  const progress = publicProgressOf(text);
+  for (const call of calls) {
+    if (purpose) bindings.set(purposeBindingKey(conversationId, call.id), purpose);
+    if (progressBindings && progress) progressBindings.set(purposeBindingKey(conversationId, call.id), progress);
+  }
+}
+
 /** Returns the matching rule or undefined, judged segment by segment on shell separators */
 export function checkDeny(cmd: string, deny: RegExp[]): RegExp | undefined {
   for (const seg of segmentsOf(cmd)) for (const r of deny) if (r.test(seg)) return r;
@@ -76,8 +148,12 @@ export async function buildRegistry(policy: HarnessPolicy = {}): Promise<{
   registry: Registry; extensions: any[]; extensionNames: string[];
   external: { name: string; tools: string[]; path: string }[];
   externalErrors: { path: string; message: string }[];
+  purposeBindings: PurposeBindings;
+  progressBindings: ProgressBindings;
 }> {
   const registry = createRegistry();
+  const purposeBindings: PurposeBindings = new Map();
+  const progressBindings: ProgressBindings = new Map();
   const allow = policy.tools?.length ? new Set(policy.tools) : null;
   // Prepare image support once during assembly (the first call starts Photon's worker)
   const images = policy.images === false ? undefined : await imageProcessor();
@@ -104,7 +180,7 @@ export async function buildRegistry(policy: HarnessPolicy = {}): Promise<{
   const guard = defineExtension({
     name: 'myos-guard',
     sections: [
-      section('myos-rules', () => policy.rules ?? '', { tag: false }),
+      section('myos-rules', () => [policy.rules ?? '', PURPOSE_RULE].filter(Boolean).join('\n\n'), { tag: false }),
       section('skills', () => skillList, { tag: false }),
     ],
     hooks: [
@@ -114,6 +190,23 @@ export async function buildRegistry(policy: HarnessPolicy = {}): Promise<{
           const cmd = String(call?.arguments?.command ?? '');
           const hit = checkDeny(cmd, deny);
           return hit ? { block: `命令被权限规则拦截（${hit.source}）` } : undefined;
+        },
+      }),
+      // An explicit region rejection must fail fast, not retry: the SDK
+      // wrapper text ("Provider returned error") looks transient to the
+      // durable retry classifier, so normalize it before classification.
+      // The rewrite carries no provider metadata and no retryable wording.
+      hook(GenerationTask, {
+        afterResponse: (message: any, api: any) => {
+          if (message?.stopReason === 'error') {
+            const normalized = normalizeRegionFailureMessage(message.errorMessage);
+            if (normalized) message.errorMessage = normalized;
+            return;
+          }
+          // The durable generation cleans up a fast response before its
+          // tool slots become visible, so the live partial cannot carry
+          // this sentence. Bind it here, before the slots are committed.
+          bindPurposes(message, api?.conversationId, purposeBindings, progressBindings);
         },
       }),
     ],
@@ -137,5 +230,5 @@ export async function buildRegistry(policy: HarnessPolicy = {}): Promise<{
   registry.install(code);
   registry.install(guard);
 
-  return { registry, extensions, extensionNames, external, externalErrors: ext.errors };
+  return { registry, extensions, extensionNames, external, externalErrors: ext.errors, purposeBindings, progressBindings };
 }

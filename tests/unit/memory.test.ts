@@ -2,7 +2,10 @@
 // Note: URIs are assembled from variables so no full viking:// string lands in source (it trips OpenViking's URI guard)
 import { test } from 'node:test';
 import assert from 'node:assert';
-import { parseOvFind, clip, renderRecall, BUDGET } from '../../src/harness/memory.ts';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { parseOvFind, clip, renderRecall, BUDGET, OpenVikingMemory } from '../../src/harness/memory.ts';
 
 const VK = 'viking' + ':' + '//';
 
@@ -47,6 +50,35 @@ test('渲染带「可能过时」提示', () => {
   const t = renderRecall({ entries: [{ uri: `${VK}a`, abstract: '旧结论', score: 0.5 }], chars: 3, truncated: false });
   assert.match(t, /可能过时/);
   assert.match(t, /旧结论/);
+});
+
+test('aborting recall kills the child process', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'myos-memory-abort-'));
+  try {
+    const pidFile = join(dir, 'pid');
+    const bin = join(dir, 'fake-ov');
+    writeFileSync(bin, `#!/bin/sh\necho $$ > ${pidFile}\nsleep 5\n`);
+    chmodSync(bin, 0o755);
+    const ctl = new AbortController();
+    const started = Date.now();
+    const pending = new OpenVikingMemory(bin).recall('query', 5, 20_000, ctl.signal);
+    const deadline = Date.now() + 2000;
+    while (!existsSync(pidFile) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(existsSync(pidFile), 'child must have started');
+    ctl.abort();
+    const r = await pending;
+    assert.equal(r.entries.length, 0);
+    assert.ok(Date.now() - started < 2000, 'aborted recall must end within 2s');
+    const pid = Number(readFileSync(pidFile, 'utf8').trim());
+    assert.ok(pid > 0);
+    // The abort callback can fire before the child is reaped; poll briefly.
+    const dead = () => { try { process.kill(pid, 0); return false; } catch { return true; } };
+    const reapDeadline = Date.now() + 2000;
+    while (!dead() && Date.now() < reapDeadline) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(dead(), 'child must be killed, not left running');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('空结果渲染为空串', () => {

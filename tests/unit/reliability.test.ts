@@ -45,7 +45,7 @@ test('分布极度偏斜时 α 会掉到 0（已知性质，不是 bug）', () =
 });
 
 test('缺席评分不参与计算', () => {
-  const trials = [{ a: 'met' }, { a: 'met' }, {}];
+  const trials: Record<string, string>[] = [{ a: 'met' }, { a: 'met' }, {}];
   assert.equal(krippendorffAlpha(trials), 1);
 });
 

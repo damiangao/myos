@@ -16,7 +16,7 @@ export interface FlipReport {
   flipRate: number;
 }
 
-type TrialLike = Verdicts | Record<string, Verdict>;
+type TrialLike = Verdicts | Record<string, string | undefined> | Record<string, Verdict>;
 
 const valueOf = (t: TrialLike, id: string): Verdict => {
   const v = (t as any)[id];

@@ -67,7 +67,7 @@ export function renderFooter(opts: {
 }): string[] {
   const { width, dim } = opts;
   const pwdLine = truncateToWidth(dim(opts.pwd), width, dim('...'));
-  const left = usageParts(opts.usage).join(' ');
+  let left = usageParts(opts.usage).join(' ');
   const right = opts.model;
   const minGap = 2;
 
@@ -76,10 +76,25 @@ export function renderFooter(opts: {
     const pad = ' '.repeat(width - visibleWidth(left) - visibleWidth(right));
     line = dim(left) + pad + dim(right);
   } else {
-    const room = width - visibleWidth(left) - minGap;
-    line = room > 0
-      ? dim(left) + ' '.repeat(Math.max(0, width - visibleWidth(left) - visibleWidth(truncateToWidth(right, room, '')))) + dim(truncateToWidth(right, room, ''))
-      : dim(truncateToWidth(left, width, '...'));
+    // The model + thinking level on the right is what the user looks at to know
+    // which model they are on: trim usage stats from the tail first, never the level.
+    const parts = usageParts(opts.usage);
+    while (parts.length && visibleWidth(left) + minGap + visibleWidth(right) > width) {
+      parts.pop();
+      left = parts.join(' ');
+    }
+    if (left && visibleWidth(left) + minGap + visibleWidth(right) <= width) {
+      const pad = ' '.repeat(width - visibleWidth(left) - visibleWidth(right));
+      line = dim(left) + pad + dim(right);
+    } else if (visibleWidth(right) <= width) {
+      line = dim(' '.repeat(width - visibleWidth(right)) + right);
+    } else {
+      // Right alone too wide: keep the "• level" suffix, truncate the model name.
+      const idx = right.lastIndexOf('•');
+      const suffix = idx >= 0 ? right.slice(idx) : '';
+      const head = idx >= 0 ? right.slice(0, idx) : right;
+      line = dim(truncateToWidth(head, Math.max(0, width - visibleWidth(suffix)), '') + suffix);
+    }
   }
   return [pwdLine, line];
 }

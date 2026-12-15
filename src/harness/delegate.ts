@@ -6,7 +6,8 @@
  * Borrowed from pi-subagents: same-shaped tool, weak tier by default, a hard cap on spawns per run,
  * no memory recall in the child, and parallel children placed in one call.
  */
-import { defineTool } from '@earendil-works/pi-durable';
+import { createHash } from 'node:crypto';
+import { configure, defineDocFamily, defineTool, LiveDoc } from '@earendil-works/pi-durable';
 import { arr, obj, opt, str } from '@earendil-works/pi-schema';
 import { AssistantEntry, UsageDoc } from '@earendil-works/pi-durable';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
@@ -50,11 +51,92 @@ const ROLE_PROMPTS: Record<string, string> = {
 
 export const MAX_DELEGATES_PER_RUN = 8;
 
+/**
+ * Durable slot bindings for delegated children, one member per parent run.
+ *
+ * Why a document and not the in-memory counter: a crash loses memory, so a
+ * replayed delegate call would spend the quota twice and create a second
+ * child for the same slot. The member is keyed by the parent submission's
+ * requestId (the MYOS run id, admitted with the parent turn), and holds the
+ * cumulative count plus slotKey -> child conversation id, written in the
+ * same atomic commit that creates the child conversation. A replay reads
+ * the binding back and reuses it instead of creating or charging again.
+ */
+interface DelegateSlotsState {
+  used: number;
+  slots: Record<string, number>;
+}
+
+export const DelegateSlotsDoc = defineDocFamily({
+  kind: 'myos.delegate.slots',
+  version: 1,
+  scope: 'conversation',
+  history: 'latest',
+  fork: 'initial',
+  family: true,
+  initial: () => ({ used: 0, slots: {} }) satisfies DelegateSlotsState,
+  checkpointWhen: () => true,
+});
+
+/**
+ * Stable identity of one delegate slot within a parent run: the parent
+ * requestId, the tool call id, the slot position, and a digest of the exact
+ * arguments. A replay of the same tool call derives the same key, so it
+ * finds the same child; different arguments are a different slot.
+ */
+export function delegateSlotKey(parentRequestId: string, callId: string, req: DelegateRequest, index: number): string {
+  const digest = createHash('sha256')
+    .update(JSON.stringify([req.task, req.tier ?? 'weak', req.role ?? null]))
+    .digest('hex');
+  return `delegate:${parentRequestId}:${callId}:${index}:${digest}`;
+}
+
+/** Deterministic MYOS event run id for one delegate call, so a replay appends to the same run instead of a second one. */
+export function delegateRunIdFor(parentRequestId: string, callId: string): string {
+  return `r-${createHash('sha256').update(`${parentRequestId}/${callId}`).digest('hex').slice(0, 8)}`;
+}
+
+/**
+ * The cancellation signal a delegate replay may use: only the current turn's
+ * signal, and only when that turn is the delegate's own parent run. A replay
+ * resumed by another session's open (or between turns) has no parent signal to
+ * borrow; its children stop through tool-task ownership instead of by a
+ * foreign session's abort.
+ */
+export function delegateAbortForParent(args: {
+  parentSessionId: string; parentRunId: string;
+  currentSessionId: string; currentRunId?: string; currentAbort?: AbortSignal;
+}): AbortSignal | undefined {
+  return args.currentAbort && args.parentSessionId === args.currentSessionId && Boolean(args.parentRunId) && args.parentRunId === args.currentRunId
+    ? args.currentAbort
+    : undefined;
+}
+
+/** The slice of the tool execution api the durable delegate path needs. */
+export interface DelegateToolApi {
+  conversationId: number;
+  callId: string;
+  taskId: any;
+  commit: (change: (tx: any) => any, context: any) => Promise<any>;
+  snapshot?: (token: any, conversationId: any, key: any, context: any) => Promise<any>;
+}
+
 /** One child conversation: fresh context, its own usage, no memory recall */
 export async function runDelegate(
   req: DelegateRequest,
   rt: DelegateRuntime,
-  host: { harness: any; context?: any; signal?: AbortSignal },
+  host: {
+    harness: any; context?: any; signal?: AbortSignal;
+    /** Parent session/conversation this child belongs to, when the caller knows it (the session does). */
+    parent?: { sessionId: string; conversationId: number };
+    /**
+     * Persist the parent-child attribution for the child conversation.
+     * Called after the child conversation is created and before it is
+     * submitted; if it throws, the child is aborted and never submitted,
+     * so no unattributed unfinished work can exist.
+     */
+    recordDelegate?: (rec: { childConversationId: number; parentSessionId: string; parentConversationId: number }) => void | Promise<void>;
+  },
 ): Promise<DelegateOutcome> {
   const harness = host.harness;
   /** Parent-side cancellation: the child must stop when the parent turn is interrupted */
@@ -86,6 +168,16 @@ export async function runDelegate(
       },
     } as any, context);
     signal?.throwIfAborted();
+    // Attribution before submit: a crash after submit must leave a record
+    // recovery can verify (parent session id -> parent conversation id in
+    // sessions.json). A crash before this point leaves no submitted work.
+    if (host.parent && host.recordDelegate) {
+      await host.recordDelegate({
+        childConversationId: Number(conv.id),
+        parentSessionId: host.parent.sessionId,
+        parentConversationId: host.parent.conversationId,
+      });
+    }
     let abortChild: Promise<void> | undefined;
     const onParentAbort = () => { abortChild ??= conv.abort(BACKGROUND_CONTEXT).catch(() => {}); };
     signal?.addEventListener('abort', onParentAbort, { once: true });
@@ -132,6 +224,202 @@ export async function runDelegate(
   }
 }
 
+/** The child conversation's agent change: the same tools, extensions and instructions as the legacy path. */
+function childAgentChange(rt: DelegateRuntime, req: DelegateRequest, ref: { provider: string; modelId: string; thinking?: string }): any {
+  return {
+    model: { provider: ref.provider, modelId: ref.modelId },
+    thinkingLevel: ref.thinking,
+    instructions: [rt.rules ?? '', ROLE_PROMPTS[req.role ?? ''] ?? ''].filter(Boolean).join('\n\n'),
+    extensions: [{ name: 'myos-tools' }, { name: 'myos-guard' }],
+    tools: ['read', 'grep', 'find', 'ls', 'skill'].map((name) => ({ name })),
+  };
+}
+
+export interface DelegateSlotPlan {
+  req: DelegateRequest;
+  index: number;
+  tier: DelegateTier;
+  ref: { provider: string; modelId: string; thinking?: string } | undefined;
+  slotKey: string;
+  childConversationId?: number;
+}
+
+export type DelegateReservation =
+  | { kind: 'unknown-parent' }
+  | { kind: 'over-quota'; parentRequestId: string; used: number }
+  | { kind: 'ready'; parentRequestId: string; plans: DelegateSlotPlan[] };
+
+/**
+ * Atomically reserve one delegate batch in the parent tool call's commit.
+ *
+ * The parent requestId is read from the live run's inputs (the submission
+ * admitted with requestId=<MYOS run id>); it is never guessed from prompt
+ * text, and a run without exactly one such requestId reserves nothing.
+ * For every slot without a binding yet, the child conversation is created
+ * (owned by this tool task, so an abort of the call aborts the child), its
+ * agent is configured, and the slot -> child id binding is written, all in
+ * this one commit: a crash either leaves the whole batch bound or none of
+ * it. The cumulative count is only charged for newly bound slots, so a
+ * replay of the same call charges nothing again.
+ */
+export async function reserveDelegateSlots(args: {
+  api: DelegateToolApi;
+  requests: DelegateRequest[];
+  rt: DelegateRuntime;
+  context: any;
+}): Promise<DelegateReservation> {
+  const { api, requests, rt, context } = args;
+  return api.commit(async (tx: any) => {
+    // Every table read happens before the first table write in this commit.
+    const live: any = await tx.doc(LiveDoc, api.conversationId);
+    const inputs: any[] = live?.run?.inputs ?? [];
+    const requestIds = new Set<string>();
+    for (const inputId of inputs) {
+      const rec: any = await tx.submission(inputId);
+      if (rec?.requestId) requestIds.add(String(rec.requestId));
+    }
+    if (requestIds.size !== 1) return { kind: 'unknown-parent' } as DelegateReservation;
+    const parentRequestId = [...requestIds][0]!;
+    const slotsDoc: any = await tx.doc(DelegateSlotsDoc, api.conversationId, parentRequestId, parentRequestId);
+    const slots: Record<string, number> = slotsDoc.slots ?? {};
+    const used = Number(slotsDoc.used ?? 0);
+    const plans: DelegateSlotPlan[] = requests.map((req, index) => {
+      const tier: DelegateTier = req.tier === 'strong' ? 'strong' : 'weak';
+      return {
+        req, index, tier,
+        ref: rt.resolveTier(tier),
+        slotKey: delegateSlotKey(parentRequestId, api.callId, req, index),
+      };
+    });
+    const fresh = plans.filter((p) => p.ref && slots[p.slotKey] === undefined);
+    if (used + fresh.length > MAX_DELEGATES_PER_RUN) {
+      return { kind: 'over-quota', parentRequestId, used } as DelegateReservation;
+    }
+    for (const plan of fresh) {
+      const record: any = await tx.createConversation({ ownership: { kind: 'task', taskId: api.taskId } });
+      const childId = Number(record.id);
+      await configure(tx, childId as any, childAgentChange(rt, plan.req, plan.ref!));
+      slots[plan.slotKey] = childId;
+      plan.childConversationId = childId;
+    }
+    for (const plan of plans) {
+      if (plan.childConversationId === undefined && slots[plan.slotKey] !== undefined) {
+        plan.childConversationId = Number(slots[plan.slotKey]);
+      }
+    }
+    slotsDoc.slots = slots;
+    slotsDoc.used = used + fresh.length;
+    return { kind: 'ready', parentRequestId, plans } as DelegateReservation;
+  }, context);
+}
+
+/**
+ * Run one durably bound delegate slot: reuse its child conversation, submit
+ * only when no submission exists under the stable slot key, otherwise wait
+ * on the existing one, and read the conclusion from its AssistantEntry.
+ * A settled submission is never resubmitted, so a replay cannot duplicate
+ * the child's model call; outcomes come back in slot order by the caller.
+ */
+export async function runBoundDelegateSlot(args: {
+  harness: any;
+  rt: DelegateRuntime;
+  plan: DelegateSlotPlan;
+  slotKey: string;
+  childConversationId: number;
+  parent: { sessionId: string; conversationId: number };
+  recordDelegate?: (rec: { childConversationId: number; parentSessionId: string; parentConversationId: number }) => void | Promise<void>;
+  signal?: AbortSignal;
+  context: any;
+}): Promise<DelegateOutcome> {
+  const { harness, rt, plan, parent, signal, context } = args;
+  const { req, tier } = plan;
+  const ref = plan.ref!;
+  const label = `${ref.provider}/${ref.modelId}`;
+  const childId = args.childConversationId;
+  const failed = async (error: string): Promise<DelegateOutcome> => {
+    const usage = await conversationUsage(harness, childId);
+    return {
+      task: req.task, tier, role: req.role, status: 'failed', text: '', model: label,
+      conversation_id: String(childId), error, usage, cost: usageCost(usage),
+    };
+  };
+  if (signal?.aborted) return failed('父轮次已中断');
+  let conv: any;
+  let existing: any;
+  try {
+    conv = await harness.conversation(childId as any, context);
+    if (!conv) return failed('子会话不存在（槽位绑定指向已消失的会话），未重建');
+    // An existing submission under the slot key is this slot's one and only
+    // child turn: wait on it instead of submitting again. A failed lookup
+    // is not a miss: submitting on a guess could duplicate the child turn.
+    existing = await harness.commit(
+      (tx: any) => tx.submissionByRequest(childId, args.slotKey), context,
+    );
+  } catch (e) {
+    return failed(`无法确认子提交状态，未重投：${String((e as Error)?.message ?? e).slice(0, 200)}`);
+  }
+  let settled: any;
+  let abortChild: Promise<void> | undefined;
+  const onParentAbort = () => { abortChild ??= conv.abort(BACKGROUND_CONTEXT).catch(() => {}); };
+  signal?.addEventListener('abort', onParentAbort, { once: true });
+  try {
+    if (existing) {
+      const sub: any = await harness.submission(existing.id, context);
+      if (!sub) return failed('子提交已消失，未重投');
+      settled = await sub.wait(context);
+    } else {
+      // Attribution before submit: a crash after submit must leave a record
+      // recovery can verify. If recording fails, the child is aborted and
+      // never submitted, so no unattributed unfinished work can exist.
+      if (args.recordDelegate) {
+        try {
+          await args.recordDelegate({
+            childConversationId: childId,
+            parentSessionId: parent.sessionId,
+            parentConversationId: parent.conversationId,
+          });
+        } catch (e) {
+          await conv.abort(BACKGROUND_CONTEXT).catch(() => {});
+          return failed(String((e as Error)?.message ?? e).slice(0, 300));
+        }
+      }
+      signal?.throwIfAborted();
+      const sub: any = await conv.submit({ type: 'input', requestId: args.slotKey, content: req.task }, context);
+      if (signal?.aborted) {
+        await conv.abort(BACKGROUND_CONTEXT);
+        signal.throwIfAborted();
+      }
+      settled = await sub.wait(context);
+    }
+  } catch (e) {
+    if (conv) await conv.abort(BACKGROUND_CONTEXT).catch(() => {});
+    return failed(String((e as Error)?.message ?? e).slice(0, 300));
+  } finally {
+    signal?.removeEventListener('abort', onParentAbort);
+    await abortChild;
+  }
+  if (settled?.status !== 'done') {
+    const detail = settled?.detail ?? settled?.error?.message ?? settled?.reason ?? settled?.status ?? 'unknown';
+    return failed(String(detail));
+  }
+  let entry: any;
+  try {
+    entry = await conv.commit((tx: any) => tx.entry(AssistantEntry, settled.answer), context);
+  } catch (e) {
+    return failed(`子结论读取失败：${String((e as Error)?.message ?? e).slice(0, 200)}`);
+  }
+  const msgs: any[] = entry?.model ?? [];
+  const last = msgs[msgs.length - 1] ?? {};
+  const text = (Array.isArray(last.content) ? last.content : [])
+    .filter((b: any) => b?.type === 'text').map((b: any) => b.text ?? '').join('');
+  const usage = await conversationUsage(harness, childId);
+  return {
+    task: req.task, tier, role: req.role, status: 'ok', text, model: `${last.provider ?? ref.provider}/${last.model ?? ref.modelId}`,
+    conversation_id: String(childId), usage: usage ?? last.usage ?? null,
+    cost: usage ? usageCost(usage) : estimateCost(rt.models, last),
+  };
+}
+
 /** Durable keeps one usage ledger per conversation: sum its buckets */
 export async function conversationUsage(harness: any, conversationId: any): Promise<any | undefined> {
   try {
@@ -169,7 +457,7 @@ function estimateCost(models: Models, last: any): number | undefined {
  */
 export interface DelegateHost {
   /** Runs the children and records the parent-child event (the session owns both) */
-  run: (requests: DelegateRequest[], rt: DelegateRuntime, context: any) => Promise<DelegateOutcome[]>;
+  run: (requests: DelegateRequest[], rt: DelegateRuntime, context: any, toolApi?: DelegateToolApi) => Promise<DelegateOutcome[]>;
   rt: DelegateRuntime;
 }
 
@@ -185,6 +473,12 @@ export function createDelegateTool(opts: { runtime: () => DelegateHost | undefin
       tier: opt(str({ description: 'weak（默认）或 strong；升档要显式说' })),
       role: opt(str({ description: '可选角色：scout / researcher / reviewer' })),
     }),
+    // Replay-safe only because execution is idempotent: every child is bound
+    // to a stable slot before it is submitted, so a rerun after a crash
+    // reuses the bound children and waits on their submissions instead of
+    // creating or submitting again. Without that, durable would deliver an
+    // interrupted error and the child's conclusion would be orphaned.
+    replay: 'safe',
     execute: async (a: { task?: string; tasks?: string[]; tier?: string; role?: string }, api: any, context?: any) => {
       const live = opts.runtime();
       if (!live) { api.output('委派不可用（会话还没准备好）'); return { isError: true }; }
@@ -196,7 +490,7 @@ export function createDelegateTool(opts: { runtime: () => DelegateHost | undefin
       }
       const tier = (a.tier === 'strong' ? 'strong' : 'weak') as DelegateTier;
       const started = Date.now();
-      const results = await live.run(list.map((task) => ({ task, tier, role: a.role })), live.rt, context);
+      const results = await live.run(list.map((task) => ({ task, tier, role: a.role })), live.rt, context, api);
       const body = results.map((r, i) => {
         const head = `#${i + 1} ${r.status === 'ok' ? '完成' : '失败'} · ${r.tier} · ${r.model}`
           + `${r.role ? ` · ${r.role}` : ''}${r.cost !== undefined ? ` · $${r.cost.toFixed(4)}` : ''}`;

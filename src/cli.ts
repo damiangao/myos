@@ -4,14 +4,12 @@
  * Exit codes (spec/cli.md §3): 0 ok / 1 check failed / 2 usage / 3 environment / 4 budget / 5 invalid input
  */
 import { execFileSync } from 'node:child_process';
-import { readFileSync, realpathSync } from 'node:fs';
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
-import { parseRecipe } from './core/parse.ts';
-import { ValidationError } from './core/schema.ts';
-import { EventStore } from './store/events.ts';
-import { runRecipe } from './runtime/run.ts';
-import { runDriver } from './agent/session.ts';
+import type { DelegateRequest, DelegateRuntime } from './harness/delegate.ts';
+import type { ToolStateUpdate } from './harness/stream.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -32,6 +30,123 @@ export function home(): string {
   return process.env.MYOS_HOME ?? join(process.env.HOME ?? '.', '.myos');
 }
 
+// Match pi's applyHttpProxySettings priority without importing its runtime.
+async function configureCliProxy() {
+  const env = process.env;
+  if (env.NODE_USE_ENV_PROXY === '0' || process.execArgv.includes('--no-use-env-proxy')) return;
+  const httpEnv = env.http_proxy ?? env.HTTP_PROXY;
+  const httpsEnv = env.https_proxy ?? env.HTTPS_PROXY;
+  let fallback: string | undefined;
+  if (httpEnv === undefined || httpsEnv === undefined) {
+    try {
+      const settings = JSON.parse(readFileSync(join(homedir(), '.pi', 'agent', 'settings.json'), 'utf8'));
+      if (typeof settings.httpProxy === 'string') fallback = settings.httpProxy.trim();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        process.stderr.write('无法读取 pi 的 settings.json，代理仅使用环境变量。\n');
+      }
+    }
+  }
+  const http = httpEnv ?? fallback;
+  const https = httpsEnv ?? fallback;
+  if (!http && !https) return;
+  const { EnvHttpProxyAgent, setGlobalDispatcher } = await import('undici');
+  try {
+    // Match pi's transport while preserving any preloaded fetch budget guard.
+    setGlobalDispatcher(new EnvHttpProxyAgent({
+      httpProxy: http, httpsProxy: https, noProxy: env.no_proxy ?? env.NO_PROXY,
+      allowH2: false, proxyTunnel: true, headersTimeout: 300_000, bodyTimeout: 300_000,
+    }));
+  } catch {
+    throw new Error('代理配置不可用，请检查 HTTP_PROXY、HTTPS_PROXY 和 pi 的 httpProxy，或升级 Node。');
+  }
+}
+
+export const DEFAULT_TURN_TIMEOUT_MS = 120_000;
+
+/**
+ * Single source for the per-turn timeout: /settings shows exactly what
+ * ask() enforces. Unset, blank, non-numeric or non-positive values fall
+ * back to the default instead of becoming NaN/0 (an instant timeout).
+ */
+export function turnTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.MYOS_TURN_TIMEOUT_MS;
+  if (raw == null || !raw.trim()) return DEFAULT_TURN_TIMEOUT_MS;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : DEFAULT_TURN_TIMEOUT_MS;
+}
+
+/** Recovery gate error from openSession: unfinished work was not resumed. */
+function isRecoveryBlocked(e: unknown): boolean {
+  return !!e && typeof e === 'object' && (e as { name?: unknown }).name === 'RecoveryBlockedError' && !!(e as { report?: unknown }).report;
+}
+
+/** Print a blocked recovery with the affected sessions; nothing was resumed. */
+async function printRecoveryBlocked(e: unknown): Promise<void> {
+  const err = e as { message?: string; report?: any };
+  let text = String(err?.message ?? e);
+  try {
+    const { formatRecoveryReport } = await import('./harness/session.ts');
+    if (err?.report) text += '\n' + formatRecoveryReport(err.report);
+  } catch { /* the message alone is enough */ }
+  process.stderr.write(text + '\n未续跑任何未完成任务，也未放弃；请重新运行 myos 并明确选择继续或放弃。\n');
+}
+
+/**
+ * Interactive recovery prompt, shown before the TUI starts (terminal still in
+ * normal mode). Anything but an explicit continue/abandon answer cancels, and
+ * a cancel blocks: the store is never opened for writing in that case.
+ */
+export async function confirmRecoveryPrompt(
+  report: any,
+  input: NodeJS.ReadableStream = process.stdin,
+  output: NodeJS.WritableStream = process.stderr,
+): Promise<{ action: 'continue' | 'abandon' | 'cancel' }> {
+  const { formatRecoveryReport } = await import('./harness/session.ts');
+  output.write(formatRecoveryReport(report) + '\n');
+  const { createInterface } = await import('node:readline');
+  const rl = createInterface({ input, output });
+  try {
+    const answer = await new Promise<string>((resolve) => {
+      let settled = false;
+      const done = (v: string) => { if (!settled) { settled = true; resolve(v); } };
+      rl.on('close', () => done('cancel'));
+      rl.question('输入 continue 继续 / abandon 放弃 / cancel 取消（默认）: ', (line) => done(line));
+    });
+    const v = answer.trim().toLowerCase();
+    if (v === 'continue' || v === '继续') return { action: 'continue' };
+    if (v === 'abandon' || v === '放弃') return { action: 'abandon' };
+    return { action: 'cancel' };
+  } finally {
+    try { rl.close(); } catch { /* already closed */ }
+  }
+}
+
+/** Session start mode for interactive runs. */
+export type SessionStart = { mode: 'new' } | { mode: 'continue' } | { mode: 'resume'; id: string } | { error: string };
+
+/**
+ * Parse interactive session flags. Default (and --new) starts fresh;
+ * -c/--continue resumes the current session; --resume resumes by id.
+ * Missing values and conflicting combinations are usage errors.
+ */
+export function parseSessionStart(rest: string[]): SessionStart {
+  const hasNew = rest.includes('--new');
+  const hasContinue = rest.includes('-c') || rest.includes('--continue');
+  const hasResume = rest.includes('--resume');
+  if (hasResume) {
+    const value = rest[rest.indexOf('--resume') + 1];
+    if (value === undefined || value.startsWith('-')) {
+      return { error: '--resume 需要会话 id' };
+    }
+  }
+  const selected = [hasNew, hasContinue, hasResume].filter(Boolean).length;
+  if (selected > 1) return { error: '--new、-c/--continue、--resume 不能混用' };
+  if (hasResume) return { mode: 'resume', id: rest[rest.indexOf('--resume') + 1]! };
+  if (hasContinue) return { mode: 'continue' };
+  return { mode: 'new' };
+}
+
 /** git branch of the current directory (footer line 1); empty when unavailable, never an error */
 export function branchName(cwd: string): string | undefined {
   try {
@@ -42,8 +157,9 @@ export function branchName(cwd: string): string | undefined {
   }
 }
 
-function usage(): void {
-  process.stderr.write(`用法:
+function usage(out: NodeJS.WritableStream = process.stderr): void {
+  out.write(`用法:
+  myos --help, -h
   myos --version
   myos check <recipe.yaml>
   myos run <recipe.yaml> [--input <json>] [--home <dir>]
@@ -55,6 +171,9 @@ function usage(): void {
   myos coverage [--days N]       覆盖率（MYOS 活跃时长 / 总活跃时长）
   myos otel check                发一个探针 trace 并打印 traceId（验证观测是否真的通）
   myos chat "<message>" [--driver pi-cli] [--dir <path>] [--tools a,b] [--home <dir>]
+  myos [-c | --continue]       继续当前会话；默认每次打开都是新会话（显式 --new 同理）
+  myos --resume <id>           恢复某个会话（id 或唯一前缀）
+  代理：优先使用 HTTP_PROXY/HTTPS_PROXY，未设置时读取 pi 的 httpProxy，支持 NO_PROXY
 `);
 }
 
@@ -63,6 +182,14 @@ export async function main(argv: string[]): Promise<number> {
   const flag = (n: string) => { const i = rest.indexOf(n); return i >= 0 ? rest[i + 1] : undefined; };
 
   if (cmd === '--version' || cmd === '-v') { process.stdout.write(version() + '\n'); return 0; }
+  if (cmd === '--help' || cmd === '-h') { usage(process.stdout); return 0; }
+  if (isEntrypoint() && (!cmd || cmd.startsWith('-') || ['chat', 'run', 'otel'].includes(cmd))) {
+    await configureCliProxy();
+  }
+  const [{ parseRecipe }, { ValidationError }, { EventStore }, { runRecipe }, { runDriver }] = await Promise.all([
+    import('./core/parse.ts'), import('./core/schema.ts'), import('./store/events.ts'),
+    import('./runtime/run.ts'), import('./agent/session.ts'),
+  ]);
 
   // `myos --plain` / `myos --tier strong`: no subcommand but flags -> interactive mode
   if (cmd && cmd.startsWith('-')) { rest = [cmd, ...rest]; cmd = ''; }
@@ -104,7 +231,7 @@ export async function main(argv: string[]): Promise<number> {
     if (usedAgent) {
       const missing = recipe.nodes
         .filter((n) => n.uses.startsWith('agent.'))
-        .map((n) => resolveTierName(profile, n.tier ?? recipe.harness.tier ?? 'weak'))
+        .map((n) => resolveTierName(profile, String(n.tier ?? recipe.harness.tier ?? 'weak')))
         .filter((ref) => ref && !models.getModel(ref.provider, ref.model));
       if (missing.length) {
         const why = explainUnavailable(models, missing[0]!.provider) ?? '未注册';
@@ -123,6 +250,8 @@ export async function main(argv: string[]): Promise<number> {
     const driverName = flag('--driver');
 
     // Default: MYOS's own harness (the main line); --driver drives an external agent (control arm)
+    // Text after the last tool block: the only segment the committed answer
+    // may be reconciled against, never the whole turn (see plain.ts).
     let streamed = '';
     if (!driverName) {
       // Lazy load: the harness pulls in all of pi-durable / pi-ai; a static import takes --version from 20ms to 260ms
@@ -135,9 +264,10 @@ export async function main(argv: string[]): Promise<number> {
       if (rest.includes('--new')) home.bumpSession(projHome);
       const profile = loadProfile(flag('--profile') ?? defaultProfilePath());
       const tier = (flag('--tier') ?? 'weak') as 'weak' | 'strong' | 'local';
-      const ref = profile.tiers[tier];
-      if (!ref) { process.stderr.write(`tier ${tier} 未配置模型\n`); return 3; }
       const modelsChat = buildModels(profile);
+      const { effectiveTiers } = await import('./harness/tiers.ts');
+      const ref = effectiveTiers(home.baseDir(), profile, modelsChat)[tier];
+      if (!ref) { process.stderr.write('tier ' + tier + ' 未配置模型\n'); return 3; }
       if (!modelsChat.getModel(ref.provider, ref.model)) {
         const why = explainUnavailable(modelsChat, ref.provider) ?? '未注册';
         process.stderr.write(`tier ${tier} 不可用（${ref.provider}）：${why}\n`);
@@ -150,25 +280,43 @@ export async function main(argv: string[]): Promise<number> {
       };
       process.on('SIGINT', onSigint);
 
-      const r = await runInHarness({
-        signal: abortCtl.signal,
-        home: projHome,
-        cwd,
-        input: message,
-        model: { provider: ref.provider, modelId: ref.model },
-        thinkingLevel: ref.thinking,
-        models: modelsChat,
-        // Memory is on for chat; --no-memory turns it off (mandatory for controlled comparisons)
-        memory: rest.includes('--no-memory') ? undefined : new OpenVikingMemory(),
-        onProgress: (p) => {
-          if (p.kind === 'text') { streamed += p.text; process.stdout.write(p.text); }
-          else if (p.kind === 'tool') process.stdout.write(`\n[tool] ${p.name}\n`);
-        },
-      });
-      // Watch deltas are throttled and may lag behind the committed answer: append only the difference, never reprint
-      if (!streamed) process.stdout.write(r.answer);
-      else if (r.answer.startsWith(streamed)) process.stdout.write(r.answer.slice(streamed.length));
-      else if (r.answer !== streamed) process.stdout.write('\n' + r.answer);
+      // One-shot chat is non-interactive: unfinished work blocks openSession, so
+      // a cancelled/unconfirmed recovery makes zero upstream requests here.
+      let r;
+      try {
+        r = await runInHarness({
+          signal: abortCtl.signal,
+          home: projHome,
+          cwd,
+          input: message,
+          model: { provider: ref.provider, modelId: ref.model },
+          thinkingLevel: ref.thinking,
+          models: modelsChat,
+          timeoutMs: turnTimeoutMs(),
+          // Memory is on for chat; --no-memory turns it off (mandatory for controlled comparisons)
+          memory: rest.includes('--no-memory') ? undefined : new OpenVikingMemory(),
+          onProgress: (p) => {
+            if (p.kind === 'text') { streamed += p.text; process.stdout.write(p.text); }
+            else if (p.kind === 'tool') { streamed = ''; if (p.progress) process.stdout.write(p.progressAppends ? p.progress : `\n${p.progress}\n`); process.stdout.write(`\n[tool] ${p.name}\n`); }
+            else if (p.kind === 'toolResult' && p.isError) {
+              // A late failure (transcript rescan, after the final text) is
+              // visible and starts a fresh text segment, as in plain mode.
+              streamed = '';
+              process.stdout.write(`\n[tool] ${p.name} failed\n`);
+            }
+          },
+        });
+      } catch (e) {
+        if (isRecoveryBlocked(e)) { await printRecoveryBlocked(e); return 3; }
+        throw e;
+      }
+      // Watch deltas are throttled and may lag behind the committed answer:
+      // append only what the trailing segment still owes, never reprint.
+      // Late tool results arrive after the final text, so reconciling
+      // against the whole turn would split the answer across the tool.
+      const { finalTextToAppend } = await import('./tui/interaction.ts');
+      const suffix = finalTextToAppend(r.answer, streamed);
+      if (suffix) process.stdout.write((streamed && !r.answer.startsWith(streamed) && r.answer !== streamed ? '\n' : '') + suffix);
       process.stdout.write(`\n${r.run_id} ${r.status}\n`);
       return r.status === 'ok' ? 0 : 1;
     }
@@ -301,61 +449,108 @@ export async function main(argv: string[]): Promise<number> {
   }
 
   if (!cmd) {
-    const [{ startChatTui }, { openSession }, profileMod, { buildModels, explainUnavailable }, { OpenVikingMemory }, homeMod, { getSupportedThinkingLevels, clampThinkingLevel }, { modelLabel }] = await Promise.all([
+    const [{ startChatTui }, { openSession, inspectUnfinished }, profileMod, { buildModels, explainUnavailable }, { OpenVikingMemory }, homeMod, { getSupportedThinkingLevels, clampThinkingLevel }, { modelLabel }] = await Promise.all([
       import('./tui/chat.ts'), import('./harness/session.ts'), import('./harness/profile.ts'),
       import('./harness/models.ts'), import('./harness/memory.ts'), import('./harness/home.ts'),
       import('@earendil-works/pi-ai'), import('./tui/interaction.ts'),
     ]);
     const profile = profileMod.loadProfile(flag('--profile') ?? defaultProfilePath());
+    // User-level tier overrides (~/.myos/tiers.yaml). Test isolation comes from
+    // an isolated HOME/MYOS_HOME, not from the --profile flag. Only registered
+    // model names are accepted — never URLs or secrets.
     const tier = (flag('--tier') ?? 'weak') as 'weak' | 'strong' | 'local';
     const ref = profile.tiers[tier];
     if (!ref) { process.stderr.write(`tier ${tier} 未配置模型\n`); return 3; }
     const cwd = flag('--dir') ?? process.cwd();
     const projHome = flag('--home') ?? homeMod.projectHome(cwd);
-    if (rest.includes('--new')) homeMod.bumpSession(projHome);
-    // --resume <id> matches the command printed on exit; without it the current session is used
-    const resumeAt = flag('--resume');
-    if (resumeAt !== undefined) {
-      const hit = homeMod.resolveSession(projHome, resumeAt);
+    // Default opens a fresh session and never inherits the previous model tier;
+    // -c/--continue resumes the current one, --resume resumes by id, --new is explicit fresh.
+    const start = parseSessionStart(rest);
+    if ('error' in start) { process.stderr.write(start.error + '\n'); return 2; }
+    let startId: string;
+    if (start.mode === 'resume') {
+      const hit = homeMod.resolveSession(projHome, start.id);
       if (hit.ambiguous) {
-        process.stderr.write(`有多个会话匹配 ${resumeAt}：${hit.ambiguous.join(', ')}\n`);
+        process.stderr.write(`有多个会话匹配 ${start.id}：${hit.ambiguous.join(', ')}\n`);
         return 2;
       }
       if (!hit.id) {
-        process.stderr.write(`没有会话 ${resumeAt}（现有：${homeMod.listSessions(projHome).join(', ') || '无'}）\n`);
+        process.stderr.write(`没有会话 ${start.id}（现有：${homeMod.listSessions(projHome).join(', ') || '无'}）\n`);
         return 3;
       }
-      homeMod.setCurrentSession(projHome, hit.id);
+      startId = hit.id;
+    } else if (start.mode === 'continue') {
+      const current = homeMod.currentSession(projHome);
+      if (!current) {
+        process.stderr.write('没有可继续的会话\n');
+        return 3;
+      }
+      startId = current;
+    } else {
+      startId = homeMod.newSessionId();
     }
 
     const models = buildModels(profile);
-    if (!models.getModel(ref.provider, ref.model)) {
-      const why = explainUnavailable(models, ref.provider) ?? '未注册';
-      process.stderr.write(`tier ${tier} 不可用（${ref.provider}）：${why}\n`);
+    const { effectiveTiers } = await import('./harness/tiers.ts');
+    const tierDefaults = effectiveTiers(homeMod.baseDir(), profile, models);
+    const startup = tierDefaults[tier]!;
+    if (!models.getModel(startup.provider, startup.model)) {
+      const why = explainUnavailable(models, startup.provider) ?? '未注册';
+      process.stderr.write(`tier ${tier} 不可用（${startup.provider}）：${why}\n`);
       return 3;
     }
+    const chatProfile = () => ({ ...profile, tiers: {
+      ...profile.tiers,
+      weak: tierDefaults.weak, strong: tierDefaults.strong,
+    } });
     // Delegate runtime: weak by default, children inherit the project rules, no memory recall
     const delegateRuntime = () => ({
       models, cwd,
       rules: undefined as string | undefined,
       resolveTier: (want: 'weak' | 'strong') => {
-        const r = profile.tiers[want];
-        // thinking comes from the profile: the weak tier is configured for `max`, and durable defaults to `off`
-        return r ? { provider: r.provider, modelId: r.model, thinking: r.thinking } : undefined;
+        const r = tierDefaults[want];
+        return { provider: r.provider, modelId: r.model, thinking: (r.thinking ?? 'off') as never };
       },
     });
-    const sessionOptions = {
+    const sessionOptions: Parameters<typeof openSession>[0] = {
       home: projHome, cwd, models,
+      id: startId,
       approve: rest.includes('--approve'), noApprove: rest.includes('--no-approve'),
-      model: { provider: ref.provider, modelId: ref.model },
-      thinkingLevel: ref.thinking,
-      // The delegate tool needs a live session; the closure resolves at call time
-      policy: { delegate: () => (session ? { run: (reqs, rt, context) => session.delegate(reqs, rt, context), rt: delegateRuntime() } : undefined) },
+      // A brand-new conversation starts from the tier defaults (overrides applied).
+      model: tier === 'weak' || tier === 'strong'
+        ? { provider: tierDefaults[tier].provider, modelId: tierDefaults[tier].model }
+        : { provider: ref.provider, modelId: ref.model },
+      thinkingLevel: tier === 'weak' || tier === 'strong' ? (tierDefaults[tier].thinking as never) : ref.thinking,
+      // The delegate tool needs a live session; openSession installs the
+      // session-owned run implementation before resume, and this closure
+      // always supplies the tier runtime, so a resumed delegate call finds
+      // both before the returned session object exists.
+      policy: { delegate: () => ({ run: (reqs: DelegateRequest[], rt: DelegateRuntime, context?: any, toolApi?: any) => session.delegate(reqs, rt, context, toolApi), rt: delegateRuntime() }) },
     };
+    // Recovery is checked before any writable open: unfinished work needs an
+    // explicit continue/abandon on an interactive terminal, and blocks
+    // otherwise. Pipes and one-shot runs keep zero-request behavior.
+    const interactiveTTY = Boolean(process.stdin.isTTY) && Boolean(process.stdout.isTTY);
+    let recoveryDecision: { action: 'continue' | 'abandon' | 'cancel' } | undefined;
+    if (interactiveTTY) {
+      const pre = await inspectUnfinished(sessionOptions);
+      if (!pre.checkError && !pre.unknownConversationIds.length && (pre.tasks.length || pre.submissions.length)) {
+        recoveryDecision = await confirmRecoveryPrompt(pre);
+      }
+    }
     // When the startup prompt chose to load, reopening must carry approve (the original flag is only a flag)
     let approved = rest.includes('--approve');
-    const approvedOptions = { ...sessionOptions, get approve() { return approved; } };
-    let session = await openSession(sessionOptions);
+    // Reopen inside the TUI must never prompt: it blocks instead of asking mid-screen.
+    const approvedOptions = { ...sessionOptions, confirmRecovery: undefined, get approve() { return approved; } };
+    let session: Awaited<ReturnType<typeof openSession>>;
+    try {
+      session = await openSession({ ...sessionOptions, ...(recoveryDecision ? { recoveryDecision: { action: recoveryDecision.action } } : {}) });
+    } catch (e) {
+      if (isRecoveryBlocked(e)) { await printRecoveryBlocked(e); return 3; }
+      throw e;
+    }
+    // Only a successful open marks the session current; failures leave it untouched.
+    homeMod.setCurrentSession(projHome, session.id);
     const memory = rest.includes('--no-memory') ? undefined : new OpenVikingMemory();
     // Prompt templates and skills: files are the truth, read once at startup (/reload runs this again)
     const { loadTemplates, parseArgs, expandTemplate } = await import('./harness/templates.ts');
@@ -366,13 +561,24 @@ export async function main(argv: string[]): Promise<number> {
 
     // The UI replays the new history and refreshes the footer after a session switch
     let onSessionSwitched: (() => void) | undefined;
-    const reopen = async (id: string) => {
-      const { model, thinkingLevel } = await session.settings();
+    // fresh: a genuinely new session takes the CURRENT tier defaults; resume/reload keep durable settings.
+    const reopen = async (id: string, fresh = false) => {
+      const { model, thinkingLevel } = fresh ? { model: undefined, thinkingLevel: undefined } : await session.settings();
+      const defaults = tierDefaults[tier] ?? { provider: ref.provider, model: ref.model, thinking: ref.thinking };
       await session.close();
-      session = await openSession({ ...approvedOptions, id, model: model ?? sessionOptions.model, thinkingLevel });
+      session = await openSession({ ...approvedOptions, id, model: model ?? { provider: defaults.provider, modelId: defaults.model }, thinkingLevel: thinkingLevel ?? (defaults.thinking as never) });
+      // Only a successful switch updates the current-session id.
       homeMod.setCurrentSession(projHome, id);
       first = true;   // first = true;   // a new session recalls memory once
       onSessionSwitched?.();
+    };
+
+    // No-arg /thinking opens the interactive selector: hand the levels to the TUI.
+    const thinkingOptions = async () => {
+      const { model, thinkingLevel } = await session.settings();
+      const active = model && models.getModel(model.provider, model.modelId);
+      if (!active) return null;
+      return { current: thinkingLevel, levels: getSupportedThinkingLevels(active) };
     };
 
     const showThinking = async (requested?: string) => {
@@ -389,10 +595,47 @@ export async function main(argv: string[]): Promise<number> {
     };
 
     let refreshSessionFooter = async () => {};
+    // /settings editing: show current tiers, validate + persist a choice.
+    const tierList = async () => {
+      const { readTierDefaults } = await import('./harness/tiers.ts');
+      const ov = readTierDefaults(homeMod.baseDir());
+      // Show the effective defaults (tier overrides applied), not the
+      // raw profile: the picker must start from what new sessions use.
+      return (['weak', 'strong'] as const).map((t) => {
+        const r = tierDefaults[t];
+        return { tier: t, provider: r.provider, model: r.model, thinking: r.thinking ?? 'off', overridden: !!ov[t] };
+      });
+    };
+    const thinkingLevelsFor = async (modelName: string) => {
+      const resolved = profileMod.resolveModelName(profile, modelName);
+      if (!resolved) return [] as string[];
+      const active = models.getModel(resolved.ref.provider, resolved.ref.model);
+      return active ? getSupportedThinkingLevels(active) : [] as string[];
+    };
+    const saveTier = async (t: 'weak' | 'strong', modelName: string, thinking: string) => {
+      const resolved = profileMod.resolveModelName(profile, modelName);
+      if (!resolved) return `未知模型：${modelName}`;
+      const active = models.getModel(resolved.ref.provider, resolved.ref.model);
+      if (!active) return `模型不可用：${resolved.ref.provider}/${resolved.ref.model}`;
+      const levels = getSupportedThinkingLevels(active);
+      const level = levels.find((l) => l === thinking.toLowerCase());
+      if (!level) return `该模型不支持思考档位：${thinking}（可用：${levels.join(' / ') || '无'}）`;
+      const { readTierDefaults, writeTierDefaults } = await import('./harness/tiers.ts');
+      const prev = readTierDefaults(homeMod.baseDir());
+      writeTierDefaults(homeMod.baseDir(), { ...prev, [t]: { model: modelName, thinking: level } });
+      tierDefaults[t] = { ...resolved.ref, thinking: level };
+      return `已保存：${t} = ${resolved.ref.provider}/${resolved.ref.model} · ${level}（新会话与新委派生效，当前会话不变）`;
+    };
+
     const sessionCtx = {
+      tierList,
+      thinkingLevelsFor,
+      saveTier,
       newSession: async () => {
-        const id = homeMod.bumpSession(projHome);
-        await reopen(id);
+        // Generate only: bumpSession would mark this id current before the
+        // switch succeeds, stranding `current` on a session that never opened.
+        const id = homeMod.newSessionId();
+        await reopen(id, true);
         return `已开新会话 ${id}`;
       },
       resume: async (query?: string) => {
@@ -414,15 +657,19 @@ export async function main(argv: string[]): Promise<number> {
         return `已记住：${trust.saveDir ?? cwd} 已受信任（下次启动生效）`;
       },
       thinking: showThinking,
+      thinkingOptions,
       settings: async () => {
+        // Read back from the live session (also after a reopen): a resumed
+        // session keeps its durable model, which may differ from the profile.
         const { model, thinkingLevel } = await session.settings();
+        const active = model ? models.getModel(model.provider, model.modelId) : undefined;
         return [
           '当前设置（只读；改文件后 /reload）',
           `  模型           ${model ? `${model.provider}/${model.modelId}` : '?'}`,
           `  思考档位       ${thinkingLevel}`,
-          `  上下文上限     ${profile.tiers[tier]?.contextWindow ?? '模型默认'}`,
-          `  压缩           ${process.env.MYOS_TURN_TIMEOUT_MS ? '阈值见 profile' : 'durable 默认（自动）'}`,
-          `  单轮超时       ${process.env.MYOS_TURN_TIMEOUT_MS ?? 180000} ms`,
+          `  上下文上限     ${active?.contextWindow ?? '模型默认'}`,
+          `  压缩           durable 默认（自动）`,
+          `  单轮超时       ${turnTimeoutMs()} ms`,
           `  项目信任       ${trust.granted ? '已授权' : trust.hasProtected ? '未授权（受限）' : '无受保护资源'}`,
           `  模板           ${templates.length} 个${templates.length ? `：${templates.map((x) => x.name).join(', ')}` : ''}`,
           '  改哪里：profiles/default.yaml · ~/.myos/prompts/*.md · 环境变量 MYOS_*',
@@ -432,11 +679,11 @@ export async function main(argv: string[]): Promise<number> {
         const { getKeybindings } = await import('@earendil-works/pi-tui');
         const kb = getKeybindings();
         const rows: [string, string][] = [
-          ['Enter 发送', 'Ctrl-J 换行'],
+          ['Enter 发送', 'Ctrl+Enter 换行（终端支持时）'],
           ['Ctrl+O 展开/收起工具输出', 'Ctrl+V 贴图'],
           ['↑/↓ 历史', 'Tab 补全'],
-          ['Ctrl-C 中断（空闲时退出）', 'Esc 取消选择器'],
-          ['PageUp/PageDown 翻转录（全屏）', '/ 命令补全 · @ 文件补全'],
+          ['Ctrl-C 中断当前回答，空闲时退出', 'Esc 取消选择器'],
+          ['PageUp/PageDown 翻转录（全屏）', '/exit 退出 · / 命令补全 · @ 文件补全'],
         ];
         const conflicts = kb?.getConflicts?.() ?? [];
         return ['快捷键', ...rows.map(([a, b]) => `  ${a.padEnd(34)} ${b}`),
@@ -546,7 +793,7 @@ export async function main(argv: string[]): Promise<number> {
         if (!text) return '还没有可复制的回答';
         const clip = (await import('@earendil-works/pi-tui')).getNativeClipboard?.();
         if (!clip) return '这个终端拿不到剪贴板';
-        await clip.writeText?.(text);
+        await (clip as any).writeText?.(text);
         return `已复制最后一条回答（${text.length} 字）`;
       },
       export: async (path?: string) => {
@@ -562,10 +809,10 @@ export async function main(argv: string[]): Promise<number> {
       },
       model: async (name?: string) => {
         if (!name) {
-          const rows = profileMod.listModelNames(profile).map((x) => `  ${x.name.padEnd(16)} ${x.ref.provider}/${x.ref.model}  (${x.kind})`);
+          const rows = profileMod.listModelNames(chatProfile()).map((x) => `  ${x.name.padEnd(16)} ${x.ref.provider}/${x.ref.model}  (${x.kind})`);
           return '可用模型：\n' + rows.join('\n') + '\n用法：/model <名字|provider/model>';
         }
-        const hit = profileMod.resolveModelName(profile, name);
+        const hit = profileMod.resolveModelName(chatProfile(), name);
         if (!hit) {
           const names = profileMod.listModelNames(profile).map((x) => x.name).join(' / ');
           return `没有这个名字：${name}\n可用：${names} 或 provider/model`;
@@ -579,7 +826,8 @@ export async function main(argv: string[]): Promise<number> {
         const { thinkingLevel } = await session.settings();
         const level = clampThinkingLevel(model, thinkingLevel);
         await session.configure({ model: { provider: model.provider, modelId: model.id }, thinkingLevel: level });
-        return `模型已切到 ${name} · 思考档位 ${level}`;
+        const reason = level === thinkingLevel ? '' : '（新模型不支持 ' + thinkingLevel + '，已调整）';
+        return `模型已切到 ${name} · 思考档位 ${level}${reason}`;
       },
     };
 
@@ -588,8 +836,9 @@ export async function main(argv: string[]): Promise<number> {
       text: string,
       onProgress: (d: string) => void,
       signal: AbortSignal,
-      onTool?: (name: string, args?: string) => void,
-      onToolResult?: (name: string, text: string, isError: boolean) => void,
+      onTool?: (name: string, args?: string, callId?: string, purpose?: string, progress?: string, progressAppends?: boolean, state?: ToolStateUpdate) => void,
+      onToolResult?: (name: string, text: string, isError: boolean, callId?: string) => void,
+      display?: string,
     ) => {
       // `@path` mentions: file content rides along with the prompt (pi semantics) and is recorded in events
       const { expandMentions } = await import('./harness/mentions.ts');
@@ -617,16 +866,30 @@ export async function main(argv: string[]): Promise<number> {
         files: mention.files,
         images,
         signal,
+        displayText: display,
+        // Turn timeout: same validated value /settings shows.
+        timeoutMs: turnTimeoutMs(),
         onProgress: (p) => {
           if (p.kind === 'text') onProgress(p.text);
-          else if (p.kind === 'tool') onTool?.(p.name, (p as any).args);
-          else if (p.kind === 'toolResult') onToolResult?.(p.name, p.text, p.isError);
+          else if (p.kind === 'tool' || p.kind === 'toolArgs') onTool?.(p.name, (p as any).args, p.callId, (p as any).purpose, (p as any).progress, (p as any).progressAppends);
+          else if (p.kind === 'toolState') onTool?.(p.name, undefined, p.callId, undefined, undefined, undefined, { status: p.status, ...(p.output !== undefined ? { output: p.output } : {}), ...(p.droppedLines !== undefined ? { droppedLines: p.droppedLines } : {}), ...(p.droppedBytes !== undefined ? { droppedBytes: p.droppedBytes } : {}) });
+          else if (p.kind === 'toolResult') onToolResult?.(p.name, p.text, p.isError, p.callId);
         },
         // Memory is recalled once, at session start, and **never for uninitialized projects** (spec/memory.md §2.1)
         memory: first && initialized ? memory : undefined,
       });
       first = false;
-      return { ok: r.status === 'ok', text: r.answer, note: `${r.run_id} ${r.status}` };
+      let error = r.error;
+      if (error?.includes('/model strong')) {
+        const { model } = await session.settings();
+        const alt = (['strong', 'weak'] as const).find(t => {
+          const m = tierDefaults[t];
+          return (m.provider !== model?.provider || m.model !== model?.modelId) && models.getModel(m.provider, m.model);
+        });
+        error = error.replace('/model strong', alt ? '/model ' + alt : '/model');
+      }
+      if (r.status === 'aborted') return { ok: false, text: r.answer, note: `${r.run_id} 已中断` };
+      return { ok: r.status === 'ok', text: r.answer, note: `${r.run_id} ${r.status}${error ? `：${error}` : ''}` };
     };
     const initialized = (await import('node:fs')).existsSync((await import('node:path')).join(cwd, 'AGENTS.md'));
     const trustMod = await import('./harness/trust.ts');
@@ -639,10 +902,14 @@ export async function main(argv: string[]): Promise<number> {
     const resumeHint = () => {
       if (hinted) return;
       hinted = true;
-      process.stdout.write(`\n要继续这次会话：\n  cd ${cwd} && myos --resume ${session.id}\n`);
+      process.stdout.write(`\n要继续这次会话：\n  cd ${cwd} && myos -c\n  cd ${cwd} && myos --resume ${session.id}\n`);
     };
     templates = loadTemplates(cwd, { home: homeMod.baseDir(), allowProject: trust.granted });
-    const title = `MYOS · ${cwd.split('/').pop()} · ${tier}(${ref.model})`;
+    // Title shows the model/thinking actually in effect (a resumed session
+    // keeps its durable model, which may differ from the startup tier).
+    const effective = await session.settings();
+    const effectiveModelLabel = effective.model ? (modelLabel(chatProfile(), effective.model) ?? `${effective.model.provider}/${effective.model.modelId}`) : `${ref.provider}/${ref.model}`;
+    const title = `MYOS · ${cwd.split('/').pop()} · ${effectiveModelLabel} · ${effective.thinkingLevel ?? 'off'}`;
     const hints = initialized ? [] : ['输入 /init 生成项目说明（AGENTS.md）。'];
     // Ask once at startup instead of making the user memorize a command (Claude Code and pi both do this).
     // Non-interactive runs (--plain, pipes) never ask; they simply do not load, matching pi -p.
@@ -693,8 +960,8 @@ export async function main(argv: string[]): Promise<number> {
             data: Buffer.from(bytes).toString('base64'),
           });
         },
-        listModels: async () =>
-          profileMod.listModelNames(profile)
+        listModels: async (registry = false) =>
+          profileMod.listModelNames(registry ? profile : chatProfile())
             .filter((x) => x.kind !== 'role')   // .filter((x) => x.kind !== 'role')   // the judge is not a chat model
             .map((x) => ({
               id: x.name,
@@ -711,14 +978,14 @@ export async function main(argv: string[]): Promise<number> {
             return { id: s.id, label: `${when} · ${what}${s.id === session.id ? ' · 当前' : ''}` };
           });
         },
-        modelLabel: `${tier}(${ref.model})`,
-        thinkingLabel: ref.thinking,
+        modelLabel: effectiveModelLabel,
+        thinkingLabel: effective.thinkingLevel,
         branch: branchName(cwd),
         status: async () => {
           const { model, thinkingLevel } = await session.settings();
           const active = model && models.getModel(model.provider, model.modelId);
           const stats = await session.stats();
-          const label = modelLabel(profile, model) ?? 'no-model';
+          const label = modelLabel(chatProfile(), model) ?? 'no-model';
           // Right side mirrors pi: provider prefix when needed, thinking level for reasoning models
           const right = active?.reasoning ? `${label} • ${thinkingLevel === 'off' ? 'thinking off' : thinkingLevel}` : label;
           return { model: right, thinking: thinkingLevel, session: session.id, usage: { ...stats } };
@@ -752,6 +1019,39 @@ function isEntrypoint(): boolean {
   }
 }
 
+/** Marker the supervisor reads to tell a business exit from a Node crash. */
+export const EXPECTED_EXIT_MARKER = 'MYOS_EXPECTED_EXIT';
+
+/**
+ * Independent descriptor carrying the exit marker. The supervisor passes
+ * its pipe as fd 3 (MYOS_EXIT_FD) so stderr stays inherited: a prompt with
+ * no trailing newline reaches the terminal before input, and business
+ * output can never glue itself onto the marker line and break parsing.
+ */
+export function exitMarkerFd(env: NodeJS.ProcessEnv = process.env): number {
+  const n = env.MYOS_EXIT_FD == null ? NaN : Number(env.MYOS_EXIT_FD);
+  return Number.isInteger(n) && n > 2 ? n : 3;
+}
+
+/**
+ * Mark an expected business exit on the supervisor's marker descriptor,
+ * synchronously so process.exit cannot truncate it. bin/supervise.mjs uses
+ * the same literal because it must stay a zero-dependency single file; a
+ * real Node crash writes no marker and is therefore classified as a crash
+ * even though it exits 1. The stderr fallback only fires when the marker
+ * descriptor is absent (an older supervisor still reading stderr).
+ */
+export function markExpectedExit(code: number): void {
+  // Only a supervised child needs the marker; a direct run must never print it.
+  if (process.env.MYOS_SUPERVISED !== '1') return;
+  const line = `[${EXPECTED_EXIT_MARKER} code=${code}]\n`;
+  try { writeFileSync(exitMarkerFd(), line); return; } catch { /* fall through to stderr */ }
+  try { writeFileSync(2, line); } catch { /* marking must never fail the exit */ }
+}
+
 if (isEntrypoint()) {
-  main(process.argv).then((c) => process.exit(c));
+  main(process.argv).then((c) => { markExpectedExit(c); process.exit(c); }).catch(async (e) => {
+    if (isRecoveryBlocked(e)) { markExpectedExit(3); await printRecoveryBlocked(e); process.exit(3); }
+    throw e;
+  });
 }

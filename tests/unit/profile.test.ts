@@ -20,6 +20,10 @@ test('默认 profile 通过校验', () => {
   assert.equal(p.judge_calibrate?.model, 'claude-opus-5-5');
   assert.equal(resolveTier(p, 'weak').provider, 'openrouter');
   assert.equal(resolveTier(p, 'weak').model, 'meta/muse-ember:floor');
+  for (const ref of [resolveTier(p, 'weak'), p.models!.muse!]) {
+    assert.equal(ref.thinking, 'max');
+    assert.ok(ref.thinkingLevels?.includes('max'));
+  }
 });
 
 test('judge 与 strong 同族时警告', () => {

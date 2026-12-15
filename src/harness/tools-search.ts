@@ -98,6 +98,7 @@ export function listDir(path: string, cwd: string): string {
   const st = statSync(abs);
   if (!st.isDirectory()) return `${rel(abs, cwd)}  (${st.size} B)`;
   const entries = readdirSync(abs).sort();
+  if (!entries.length) return '目录为空';
   const lines = entries.slice(0, 500).map((e) => {
     const p = join(abs, e);
     try {

@@ -47,7 +47,7 @@ export async function runInHarness(o: HarnessRunOptions): Promise<HarnessRunResu
     thinkingLevel: o.thinkingLevel,
   });
   try {
-    const r = await s.ask(o.input, { onProgress: o.onProgress, memory: o.memory, signal: o.signal });
+    const r = await s.ask(o.input, { onProgress: o.onProgress, memory: o.memory, signal: o.signal, timeoutMs: o.timeoutMs });
     const correlation_id = String((r.events.find((e) => (e as any).correlation_id) as any)?.correlation_id ?? '');
     return { run_id: r.run_id, correlation_id, events: r.events, status: r.status, answer: r.answer, usage: r.usage };
   } finally {

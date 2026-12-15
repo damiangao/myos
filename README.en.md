@@ -1,11 +1,8 @@
-# MYOS
+# myos
 
-**Turn what one person did once into a practice that improves itself.**
+**A personal agent harness that learns from experience.**
 
-MYOS is a local agent control surface — not another chat client. It records work as measurable
-trajectories, then uses them to answer a harder question: did this change actually make things
-better? The goal is personal RSI: freeze experience, and let evidence rather than intuition decide
-what stays.
+myos runs in your terminal and records what the agent did. You can review those records to see whether a change helped the next time you tackled a similar task.
 
 > **Status: early, used by its author.** Daily agent basics (TUI, tools, multi-turn, abort, session
 > resume, skills, memory) run today; they are being validated against real work. Turning trajectories
@@ -14,7 +11,7 @@ what stays.
 
 ## Why another agent CLI
 
-Existing agents are good at *this one task*. MYOS cares about the **second time**:
+Existing agents are good at *this one task*. myos cares about the **second time**:
 
 - after you have done something three times, can it become a reusable practice
 - after you change that practice, did it improve or merely change
@@ -26,8 +23,8 @@ is kept or rolled back. An "optimisation" without measurement is not an optimisa
 ## Quick start
 
 ```bash
-git clone https://github.com/damiangao/MYOS.git
-cd MYOS
+git clone https://github.com/damiangao/myos.git
+cd myos
 npm install
 npm link            # then `myos` works from any project directory
 
@@ -35,9 +32,13 @@ cd ~/your-project   # cwd is the workspace, same as pi
 myos                # interactive TUI
 ```
 
-Node ≥ 24 only. The default `weak` tier is `gpt-6.2-sol` (low) and `strong` is `gpt-6.3-astra`; if a key is missing, startup tells you which one.
+`myos` uses Undici with `HTTP_PROXY` and `HTTPS_PROXY`, falling back to `httpProxy` in `~/.pi/agent/settings.json` for each unset variable. Use `NO_PROXY` for direct connections or `NODE_USE_ENV_PROXY=0` to skip automatic configuration.
+
+Node ≥ 24 only. The default `weak` tier is OpenRouter's `meta/muse-ember:floor` (max), using `OPENROUTER_API_KEY`; `strong` is `gpt-6.3-astra`, using `MYOS_NEXUS_KEY`. If a key is missing, startup names it and exits with code 3 — set it, then rerun `myos`. Do not type the key on the command line (it enters shell history): run `read -s OPENROUTER_API_KEY`, paste the key (no echo), then `export OPENROUTER_API_KEY`, and rerun `myos`; same for `strong` with `MYOS_NEXUS_KEY`.
 
 ```bash
+myos                # fresh session (every launch is new; the old tier is not inherited)
+myos -c             # continue the current session; myos --resume <id> resumes a session
 myos --plain        # long-lived REPL without TUI (pipes, remote, debugging)
 myos chat "..."     # one-shot run, does not inherit the previous session
 myos ls             # projects and sessions at a glance
@@ -52,6 +53,7 @@ myos feedback       # review recorded judgements
 | `/init` | let the agent read the repo and write `AGENTS.md` from what it actually read |
 | `/model [name]` | switch model; without an argument lists tiers, named models, `provider/model` |
 | `/thinking [level]` | show or set the thinking level, validated against the current model |
+| `/settings` | In fullscreen mode, choose the default model and thinking level for weak or strong. Esc cancels. Changes in `~/.myos/tiers.yaml` apply to new sessions and delegations. Current and resumed sessions keep their settings. |
 | `/new` `/resume <n>` | new session / switch session |
 | `/reload` | reload extensions and skills |
 | `/trust` | remember this directory's project trust |
@@ -65,19 +67,20 @@ myos feedback       # review recorded judgements
 ```yaml
 tiers:
   weak:
-    provider: nexus-codex
-    model: gpt-6.2-sol
-    baseUrl: https://…/codex_pro
-    thinking: low          # default thinking level for new sessions
+    provider: openrouter
+    model: meta/muse-ember:floor
+    baseUrl: https://openrouter.ai/api/v1
+    thinking: max          # default thinking level for new sessions
   strong:
     provider: nexus-codex
     model: gpt-6.3-astra
     baseUrl: https://…/codex_pro
+    apiKeyEnv: MYOS_NEXUS_KEY
     contextWindow: 272000  # above this the relay bills at the higher tier (astra tiers like sol)
     thinking: low
 ```
 
-Keys never enter the repo: MYOS reads the env var named by `apiKeyEnv`, then `~/.pi/agent/auth.json`.
+Keys never enter the repo: myos reads `apiKeyEnv` first (`strong`: `MYOS_NEXUS_KEY`), then `<PROVIDER>_API_KEY` when unset (default `weak`: `OPENROUTER_API_KEY`), then `~/.pi/agent/auth.json`. Name the variable only; never write the key value.
 
 ## Docs
 
@@ -90,7 +93,7 @@ Keys never enter the repo: MYOS reads the env var named by `apiKeyEnv`, then `~/
 ## Relationship to pi
 
 The bottom layer uses `pi-ai` (model calls) and `pi-durable` (session state and tasks) instead of
-re-implementing them. MYOS owns the policy layer: system prompt, tool set, permissions, compaction,
+re-implementing them. myos owns the policy layer: system prompt, tool set, permissions, compaction,
 tiers, measurement. **Only what you own can be changed by measurement.** The `pi` CLI stays as a
 control arm: the same tasks run on both, compared on score and cost.
 

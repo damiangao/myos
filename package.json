@@ -14,9 +14,11 @@
     "test": "node --test 'spec/*.test.ts' 'tests/unit/*.test.ts'",
     "test:unit": "node --test tests/unit/*.test.ts",
     "test:spec": "node --test spec/*.test.ts",
+    "test:e2e": "node tests/e2e/coverage.ts",
     "test:integration": "node --test 'tests/integration/*.test.ts'",
     "spec:list": "node scripts/spec-list.mjs",
     "spec:verify": "node scripts/spec-verify.mjs",
+    "typecheck": "tsc --noEmit",
     "check": "node --check src/cli.ts",
     "check:comments": "node scripts/check-comments-en.mjs"
   },
@@ -30,7 +32,8 @@
     "@earendil-works/pi-ai": "^1.9.0",
     "@earendil-works/pi-coding-agent": "^1.9.0",
     "@earendil-works/pi-durable": "^1.9.0",
-    "@earendil-works/pi-tui": "^1.9.0"
+    "@earendil-works/pi-tui": "^1.9.0",
+    "undici": "^8.12.4"
   },
   "files": [
     [

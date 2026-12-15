@@ -138,19 +138,63 @@ async function main() {
     return 1;
   }
 
-  const child = spawn(process.execPath, [join(root, 'src/cli.ts'), ...args], { cwd: process.cwd(), stdio: 'inherit' });
+  // The expected-exit marker travels on its own descriptor (fd 3), never
+  // on stderr: stderr/stdout/stdin stay inherited, so a prompt without a
+  // trailing newline is visible before the user types, and business
+  // output cannot glue itself onto the marker line and break parsing.
+  const child = spawn(process.execPath, [join(root, 'src/cli.ts'), ...args], { cwd: process.cwd(), stdio: ['inherit', 'inherit', 'inherit', 'pipe'], env: { ...process.env, MYOS_SUPERVISED: '1', MYOS_EXIT_FD: '3' } });
   const startedAt = Date.now();
-  const code = await new Promise((res) => child.on('close', (c, sig) => res(sig ? 130 : (c ?? 1))));
-
+  let expectedExitCode;
+  let markerTail = '';
+  let markerEnded = false;
+  let closed = false;
+  let exitCode_;
+  let signal_;
+  let settle;
+  const settled = new Promise((res) => { settle = res; });
+  const maybeSettle = () => { if (closed && markerEnded) settle({ code: exitCode_, signal: signal_ }); };
+  const markerStream = child.stdio[3];
+  if (markerStream) {
+    markerStream.on('data', (chunk) => {
+      markerTail += chunk.toString('utf8');
+      let idx;
+      while ((idx = markerTail.indexOf('\n')) >= 0) {
+        const parsed = parseExpectedExitMarker(markerTail.slice(0, idx + 1));
+        if (parsed !== undefined) expectedExitCode = parsed;
+        markerTail = markerTail.slice(idx + 1);
+      }
+    });
+    markerStream.on('end', () => {
+      const parsed = parseExpectedExitMarker(markerTail);
+      if (parsed !== undefined) expectedExitCode = parsed;
+      markerTail = '';
+      markerEnded = true;
+      maybeSettle();
+    });
+  } else {
+    markerEnded = true;
+  }
+  child.on('close', (c, sig) => { exitCode_ = c; signal_ = sig; closed = true; maybeSettle(); });
+  // Wait for the marker stream to end as well as the process to close, so
+  // the marker is always captured before classification.
+  const { code: exitCode, signal } = await settled;
+  const code = signal ? (signal === 'SIGINT' ? 130 : null) : (exitCode ?? 1);
   const ranMs = Date.now() - startedAt;
-  // Health: a clean exit (0/130) or 30 seconds of runtime (it started; the user closed it)
-  const healthy = code === 0 || code === 130 || ranMs > 30_000;
-  if (healthy) {
-    if (cur) { writeState({ ...state, lastGood: cur, lastGoodAt: new Date().toISOString() }); log(`标记 ${cur} 为可用`); }
+  // Expected business exits (docs/spec/cli.md section 3, marked by the
+  // child) are not crashes. A Node crash also exits 1, so codes 1-5 are
+  // only expected together with the marker; 0 is a controlled exit, and
+  // SIGINT is the user's interrupt. Every other signal and every unmarked
+  // non-zero code is a crash, however long the child ran.
+  if (classifyExit({ code: exitCode, signal, expectedExitCode }) === 'expected') {
+    if (code === 0 || code === 130) {
+      if (cur) { writeState({ ...state, lastGood: cur, lastGoodAt: new Date().toISOString() }); log(`标记 ${cur} 为可用`); }
+    } else {
+      log(`预期退出 code=${code}，不回滚`);
+    }
     return code;
   }
 
-  log(`异常退出 code=${code}，运行 ${(ranMs / 1000).toFixed(1)}s`);
+  log(`异常退出 code=${signal ? `signal ${signal}` : `code=${code ?? 1}`}，运行 ${(ranMs / 1000).toFixed(1)}s`);
   const patch = saveScene(root);
 
   // Order: quarantine uncommitted changes first (the common case), then consider commit rollback
@@ -176,8 +220,38 @@ async function main() {
   return 1;
 }
 
+/** Expected child exit codes: normal business results, never a crash signal. */
+const EXPECTED_EXIT_CODES = new Set([0, 1, 2, 3, 4, 5]);
+
+/** Marker the child writes on its own descriptor before exiting with a business code. */
+const EXPECTED_EXIT_MARKER = 'MYOS_EXPECTED_EXIT';
+
+/** Extract the expected-exit code from a marker line, or undefined. */
+function parseExpectedExitMarker(line) {
+  const m = String(line).match(/^\s*\[MYOS_EXPECTED_EXIT code=(\d+)\]\s*$/);
+  return m ? Number(m[1]) : undefined;
+}
+
+/**
+ * Classify a child exit: 'expected' for a marked business exit, a clean 0,
+ * or SIGINT; 'crash' for every other signal and every unmarked non-zero
+ * code (which is how a real Node crash surfaces as 1).
+ */
+function classifyExit({ code, signal, expectedExitCode }) {
+  if (signal) return signal === 'SIGINT' ? 'expected' : 'crash';
+  const c = code ?? 1;
+  if (c === 0) return 'expected';
+  if (expectedExitCode === c && EXPECTED_EXIT_CODES.has(c)) return 'expected';
+  return 'crash';
+}
+
+/** Whether this exit is an expected business result; codes 1-5 need the marker. */
+function isExpectedExit(code, expectedExitCode) {
+  return classifyExit({ code, signal: null, expectedExitCode }) === 'expected';
+}
+
 // Exports functions when imported (for tests) and runs the main flow only when executed
-export { selfCheck, saveScene, rollback, head, isGit, isDirty, quarantine };
+export { selfCheck, saveScene, rollback, head, isGit, isDirty, quarantine, isExpectedExit, EXPECTED_EXIT_CODES, EXPECTED_EXIT_MARKER, parseExpectedExitMarker, classifyExit };
 if (process.argv[1] && resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname)) {
   process.exit(await main());
 }

@@ -35,12 +35,17 @@ try {
 // assert: every code comment is English (WORKING-AGREEMENT §11.6)
 const comments = spawnSync('node', ['scripts/check-comments-en.mjs'], { encoding: 'utf8' });
 
+// assert: type errors never ship (added 2026-12-12, user-approved): `npm run typecheck` (tsc --noEmit) must exit 0.
+// A red typecheck once let an undeclared variable kill the progress stream silently (loops/0243).
+const typecheck = spawnSync('npm', ['run', 'typecheck'], { encoding: 'utf8' });
+
 const checks = [
   ['#1 npm test 退出 0', r.status === 0],
   ['#1 pass ≥ 1', (out.match(/(?:^# pass |ℹ pass )(\d+)/m)?.[1] ?? '0') !== '0'],
   [`#2 全量在 5 分钟内（实际 ${(ms / 1000).toFixed(1)}s）`, ms < BUDGET_MS],
   ['#3 软链调用可执行（npm link / bin）', linkOk],
   ['#4 代码注释一律英文', comments.status === 0],
+  ['#5 tsc --noEmit 退出 0（类型错误不放行）', typecheck.status === 0],
 ];
 
 let ok = true;
