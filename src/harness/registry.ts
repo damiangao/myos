@@ -58,7 +58,8 @@ const segmentsOf = (cmd: string) => cmd.split(/\n|&&|\|\||;|\|/).map((s) => s.tr
  */
 export const PURPOSE_RULE = [
   '工具轮公开目的：每次调用工具前，先用一行公开文本写 `【目的】一句简短人话`（例如 `【目的】排查旧会话为什么继承了旧档位`）。',
-  '这行只说这个小任务在干嘛，用自然语言描述任务本身，不要写成工具清单：禁止输出 `【目的】read 正在读取 A.txt、B.txt、C.txt` 这样的工具名与文件列表，也不要把文件路径、参数或推理过程写进来，不要超过 30 字。',
+  '这行只说当前这一步在干嘛，用自然语言描述任务本身，不要写成工具清单：禁止输出 `【目的】read 正在读取 A.txt、B.txt、C.txt` 这样的工具名与文件列表，也不要把文件路径、参数或推理过程写进来，不要超过 30 字。',
+  '只写当前动作，不写已完成事项的回顾前缀：禁止 `【目的】已摸清 Goal 的费用字段，正在查找子代理费用该从哪累加。` 这种「先说已做完什么，再说正在做什么」的写法，应直接写成 `【目的】查找子代理费用该从哪累加`。',
   '同一目的连续调用时重复完全相同的句子；换目的时另起一轮并改写。',
   '轮与轮之间有值得用户知道的新发现、结论或下一步时，可用一句普通公开文本说明结果或下一步（不带标记，不重复目的句）；没有新信息时不补话，避免刷屏。',
   '没有工具调用时，不要输出这一行。',
@@ -160,9 +161,24 @@ export async function buildRegistry(policy: HarnessPolicy = {}): Promise<{
   const tools = ALL_TOOLS(policy.cwd, images).filter((t) => !allow || allow.has(t.name));
   // Subagents: the tool exists only when a harness can actually run children
   if (policy.delegate) {
-    const { createDelegateTool } = await import('./delegate.ts');
+    const {
+      createDelegateTool, createDelegateStatusTool, createDelegateCancelTool, createDelegateProgressTool,
+      createDelegateReplyTool, createDelegateGuideTool, createDelegateAskParentTool,
+    } = await import('./delegate.ts');
     const tool = createDelegateTool({ runtime: policy.delegate });
     if (!allow || allow.has(tool.name)) tools.push(tool as any);
+    const statusTool = createDelegateStatusTool({ runtime: policy.delegate });
+    if (!allow || allow.has(statusTool.name)) tools.push(statusTool as any);
+    const cancelTool = createDelegateCancelTool({ runtime: policy.delegate });
+    if (!allow || allow.has(cancelTool.name)) tools.push(cancelTool as any);
+    const replyTool = createDelegateReplyTool({ runtime: policy.delegate });
+    if (!allow || allow.has(replyTool.name)) tools.push(replyTool as any);
+    const guideTool = createDelegateGuideTool({ runtime: policy.delegate });
+    if (!allow || allow.has(guideTool.name)) tools.push(guideTool as any);
+    const progressTool = createDelegateProgressTool();
+    if (!allow || allow.has(progressTool.name) || allow.has('delegate')) tools.push(progressTool as any);
+    const askParentTool = createDelegateAskParentTool();
+    if (!allow || allow.has(askParentTool.name) || allow.has('delegate')) tools.push(askParentTool as any);
   }
 
   // Permissions: one hard rule by default — no shell command with external side effects (effects.md §5)
@@ -176,7 +192,8 @@ export async function buildRegistry(policy: HarnessPolicy = {}): Promise<{
   const skillList = renderSkillList(skills);
   if (skills.length) tools.push(createSkillTool(policy.cwd!, skills) as any);
 
-  const code = defineExtension({ name: 'myos-tools', tools });
+  const { BackgroundDelegateTask } = await import('./background.ts');
+  const code = defineExtension({ name: 'myos-tools', tools, tasks: [BackgroundDelegateTask] });
   const guard = defineExtension({
     name: 'myos-guard',
     sections: [

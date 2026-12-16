@@ -1,10 +1,26 @@
 /** Long-lived REPL without a TUI (pipes, remote, debugging). Shares the same HarnessSession as the TUI. */
 import { createInterface } from 'node:readline';
 import { handleSlash, HELP } from './commands.ts';
-import { sameStage, toolGroupLine, toolPhase, findToolResultTarget, finalTextToAppend, type ToolCallRec } from './interaction.ts';
-import type { ToolStateUpdate } from '../harness/stream.ts';
+import { sameStage, toolGroupLine, toolPhase, findToolResultTarget, finalTextToAppend, taskProgressLine, type ToolCallRec } from './interaction.ts';
+import type { TaskProgress, ToolStateUpdate } from '../harness/stream.ts';
+import type { BackgroundNotice } from '../harness/background.ts';
+import {
+  runGoalLoop,
+  type GoalAfterRoundResult, type GoalBackgroundWakeOutcome, type GoalCommandOutcome, type GoalNextRoundResult,
+  type GoalResumeOutcome, type GoalRoundOutcome, type GoalRoundTicket,
+} from '../harness/goal.ts';
 
 import { addNote } from '../harness/feedback.ts';
+
+export interface PlainAskResult {
+  ok: boolean;
+  text: string;
+  note?: string;
+  status?: string;
+  runId?: string;
+  events?: readonly any[];
+  usage?: unknown;
+}
 
 export interface PlainOptions {
   title: string;
@@ -36,6 +52,14 @@ export interface PlainOptions {
     compact: (instructions?: string) => Promise<string>;
     copy: () => Promise<string>;
     export: (dir?: string) => Promise<string>;
+    goal?: (args: string) => Promise<GoalCommandOutcome>;
+    goalNextRound?: () => Promise<GoalNextRoundResult>;
+    goalAfterRound?: (ticket: GoalRoundTicket, outcome: GoalRoundOutcome) => Promise<GoalAfterRoundResult>;
+    goalAbortRound?: (ticket: GoalRoundTicket | undefined, reason: string) => Promise<GoalAfterRoundResult>;
+    goalResumePending?: () => Promise<GoalResumeOutcome>;
+    goalBackgroundWake?: () => Promise<GoalBackgroundWakeOutcome>;
+    background?: (args: string) => Promise<string>;
+    backgroundNotices?: () => Promise<BackgroundNotice[]>;
   };
   ask: (
     text: string,
@@ -44,7 +68,9 @@ export interface PlainOptions {
     onTool?: (name: string, args?: string, callId?: string, purpose?: string, progress?: string, progressAppends?: boolean, state?: ToolStateUpdate) => void,
     onToolResult?: (name: string, text: string, isError: boolean, callId?: string) => void,
     display?: string,
-  ) => Promise<{ ok: boolean; text: string; note?: string }>;
+    askOpts?: { runId?: string; goalRound?: boolean },
+    onTask?: (task: TaskProgress) => void,
+  ) => Promise<PlainAskResult>;
   onExit?: () => Promise<void> | void;
 }
 
@@ -52,18 +78,65 @@ export async function startPlain(o: PlainOptions): Promise<void> {
   process.stdout.write(o.title + '\n');
   const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: false });
   let ctl: AbortController | undefined;
+  let driveCtl: AbortController | undefined;
+  let activeDrive: Promise<void> | undefined;
+  let goalWakeBusy = false;
+  let pendingGoalWake: { wake: boolean; text?: string } | undefined;
 
   const interrupt = () => {
+    // While a goal drive is between rounds there is no per-turn controller:
+    // SIGINT must cancel the drive, not close the REPL.
     if (ctl) ctl.abort();
+    else if (driveCtl) driveCtl.abort();
     else rl.close();
   };
   process.on('SIGINT', interrupt);
   rl.once('close', () => process.off('SIGINT', interrupt));
 
-  for await (const line of rl) {
-    const text = line.trim();
-    if (!text) continue;
-    ctl = new AbortController();
+  // Completion notices from durable background jobs are printed while idle;
+  // during a turn they are queued so output lines never interleave.
+  const pendingNotices: string[] = [];
+  let noticeBusy = false;
+  const flushPendingNotices = () => {
+    if (ctl || driveCtl) return;
+    while (pendingNotices.length) process.stdout.write(`\n${pendingNotices.shift()}\n`);
+  };
+  const noticeTimer = o.ctx?.backgroundNotices
+    ? setInterval(async () => {
+        if (noticeBusy) return;
+        noticeBusy = true;
+        try {
+          const notices = await o.ctx!.backgroundNotices!();
+          for (const notice of notices) {
+            if (ctl || driveCtl) pendingNotices.push(notice.text);
+            else process.stdout.write(`\n${notice.text}\n`);
+          }
+        } catch { /* notice polling must never break the REPL */ } finally {
+          noticeBusy = false;
+        }
+      }, 200)
+    : undefined;
+  noticeTimer?.unref?.();
+
+  /**
+   * Run one plain turn and print its streamed/final output. Each call creates
+   * its own abort controller and tool-view state, so a goal continuation round
+   * is an ordinary turn that can be interrupted and does not leak UI state.
+   */
+  const runOneTurn = async (
+    text: string,
+    display: string | undefined,
+    askOpts: { runId?: string; goalRound?: boolean } | undefined,
+    noteTail: (r: PlainAskResult) => string,
+    outerSignal?: AbortSignal,
+  ): Promise<PlainAskResult> => {
+    const turnCtl = new AbortController();
+    ctl = turnCtl;
+    const onOuterAbort = () => turnCtl.abort();
+    if (outerSignal) {
+      if (outerSignal.aborted) turnCtl.abort();
+      else outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+    }
     // Text after the last tool block of this ask: the only segment the
     // committed answer may be reconciled against, never the whole turn.
     let trailing = '';
@@ -100,10 +173,10 @@ export async function startPlain(o: PlainOptions): Promise<void> {
         process.stdout.write(progress);
         return;
       }
-      const text = progress.trim();
-      if (!text) return;
+      const text2 = progress.trim();
+      if (!text2) return;
       flushPending();
-      process.stdout.write(`\n${text}\n`);
+      process.stdout.write(`\n${text2}\n`);
     };
     const onPlainTool = (name: string, args?: string, callId?: string, purpose?: string, progress?: string, progressAppends?: boolean, state?: ToolStateUpdate) => {
       if (state) return;
@@ -149,18 +222,115 @@ export async function startPlain(o: PlainOptions): Promise<void> {
       // Success pairs silently: its phase line is already correct.
     };
     const onDelta = (d: string) => { trailing += d; flushPending(); process.stdout.write(d); };
-    // Shared turn ending for slash and ordinary input: flush the pending
+    const onPlainTask = (task: TaskProgress) => {
+      flushPending();
+      process.stdout.write(`\n  ${taskProgressLine(task)}\n`);
+    };
+    // Shared turn ending for slash, goal rounds and ordinary input: flush the pending
     // tool line, then append only what the committed answer still owes
-    // after the trailing segment. Only the run-note tail differs.
-    const finishTurn = (r: { text: string; note?: string }, noteTail: (r: { text: string; note?: string }) => string) => {
+    // after the trailing segment.
+    const finishTurn = (r: PlainAskResult) => {
       flushPending();
       const suffix = finalTextToAppend(r.text, trailing);
       if (suffix) process.stdout.write(suffix);
       process.stdout.write(noteTail(r));
     };
     try {
+      const r = await o.ask(text, onDelta, turnCtl.signal, onPlainTool, onPlainToolResult, display, askOpts, onPlainTask);
+      finishTurn(r);
+      return r;
+    } finally {
+      if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort);
+      if (ctl === turnCtl) ctl = undefined;
+      flushPendingNotices();
+    }
+  };
+
+  const normalTail = (r: PlainAskResult) => `\n${r.note ?? ''}\n\n`;
+  const slashTail = (r: PlainAskResult) => (r.note ? `\n${r.note}` : '') + '\n';
+
+  const driveGoal = async (outcome: GoalCommandOutcome | GoalResumeOutcome) => {
+    if (outcome.text) process.stdout.write(outcome.text + '\n');
+    if (!outcome.run) return;
+    if (!o.ctx?.goalNextRound || !o.ctx.goalAfterRound || !o.ctx.goalAbortRound) {
+      process.stdout.write('目标控制不可用\n');
+      return;
+    }
+    // Cover the whole drive lifecycle: Ctrl-C in the gap between ask end and
+    // the next ticket aborts this controller instead of closing the REPL.
+    const controller = new AbortController();
+    driveCtl = controller;
+    try {
+      await runGoalLoop({
+        goalNextRound: o.ctx.goalNextRound,
+        goalAfterRound: o.ctx.goalAfterRound,
+        goalAbortRound: o.ctx.goalAbortRound,
+      }, async (prompt, display, askOpts) => {
+        const r = await runOneTurn(prompt, display, askOpts, normalTail, controller.signal);
+        return r;
+      }, (line) => process.stdout.write(line + '\n'), controller.signal);
+    } finally {
+      if (driveCtl === controller) driveCtl = undefined;
+      flushPendingNotices();
+    }
+  };
+
+  // A reopened session may carry a confirmed pending goal between rounds:
+  // drive it once through the same host loop (bounded by persisted quota).
+  try {
+    const pending = await o.ctx?.goalResumePending?.();
+    if (pending?.text || pending?.run) await driveGoal(pending ?? {});
+  } catch (e) {
+    process.stdout.write(`失败：${(e as Error).message.slice(0, 200)}\n\n`);
+  }
+
+  // While a goal waits for background delegates, the input loop stays free.
+  // This timer checks the durable wait set; a successful all-ok transition
+  // claims at most one wake and runs the continuation as a drive.
+  const goalWakeTimer = o.ctx?.goalBackgroundWake
+    ? setInterval(async () => {
+        if (goalWakeBusy || activeDrive || ctl || driveCtl) return;
+        goalWakeBusy = true;
+        try {
+          let wake: GoalBackgroundWakeOutcome;
+          if (pendingGoalWake) {
+            wake = pendingGoalWake;
+            pendingGoalWake = undefined;
+          } else {
+            wake = await o.ctx!.goalBackgroundWake!();
+          }
+          if (activeDrive || ctl || driveCtl) {
+            if (wake.wake || wake.text) pendingGoalWake = wake;
+            return;
+          }
+          if (wake.wake) {
+            activeDrive = driveGoal({ run: true, ...(wake.text ? { text: wake.text } : {}) });
+            try { await activeDrive; } finally { activeDrive = undefined; flushPendingNotices(); }
+          } else if (wake.text) {
+            process.stdout.write(`\n${wake.text}\n`);
+            flushPendingNotices();
+          }
+        } catch { /* wake polling must never break the REPL */ } finally {
+          goalWakeBusy = false;
+        }
+      }, 200)
+    : undefined;
+  goalWakeTimer?.unref?.();
+
+  for await (const line of rl) {
+    // A background wake may start a goal drive while input is arriving: wait
+    // until polling settles or its drive finishes, so a user turn never runs
+    // concurrently with a goal round.
+    for (;;) {
+      if (activeDrive) { await activeDrive.catch(() => {}); continue; }
+      if (!goalWakeBusy) break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const text = line.trim();
+    if (!text) continue;
+    try {
       const handled = await handleSlash(text, {
-        ask: async (prompt, display) => { trailing = ''; const r = await o.ask(prompt, onDelta, ctl!.signal, onPlainTool, onPlainToolResult, display); finishTurn(r, (res) => (res.note ? `\n${res.note}` : '') + '\n'); },
+        ask: (prompt, display) => runOneTurn(prompt, display, undefined, slashTail),
         exit: async () => { await o.onExit?.(); process.exit(0); },
         state: () => process.stdout.write('（用 `myos state` 查看，或 /init 让 agent 维护）\n'),
         help: () => process.stdout.write(HELP + '\n'),
@@ -188,21 +358,27 @@ export async function startPlain(o: PlainOptions): Promise<void> {
         compact: async (i) => { const s = ((await o.ctx?.compact(i)) ?? '不支持'); process.stdout.write(s + '\n'); return s; },
         copy: async () => { const s = ((await o.ctx?.copy()) ?? '不支持'); process.stdout.write(s + '\n'); return s; },
         export: async (d) => { const s = ((await o.ctx?.export(d)) ?? '不支持'); process.stdout.write(s + '\n'); return s; },
-        note: (text) => {
-          if (!text) { process.stdout.write('用法：/note 这里少了分页\n'); return; }
-          const r = addNote({ home: o.home, text });
+        goal: async (args) => {
+          const outcome = await o.ctx?.goal?.(args);
+          if (!outcome) { process.stdout.write('不支持\n'); return; }
+          await driveGoal(outcome);
+        },
+        delegate: async (args) => {
+          process.stdout.write(((await o.ctx?.background?.(args)) ?? '不支持') + '\n');
+        },
+        note: (text2) => {
+          if (!text2) { process.stdout.write('用法：/note 这里少了分页\n'); return; }
+          const r = addNote({ home: o.home, text: text2 });
           process.stdout.write(`已记下（run=${r.runId}）\n`);
         },
       });
       if (handled) continue;
-      trailing = '';
-      const r = await o.ask(text, onDelta, ctl.signal, onPlainTool, onPlainToolResult);
-      finishTurn(r, (res) => `\n${res.note ?? ''}\n\n`);
+      await runOneTurn(text, undefined, undefined, normalTail);
     } catch (e) {
       process.stdout.write(`失败：${(e as Error).message.slice(0, 200)}\n\n`);
-    } finally {
-      ctl = undefined;
     }
   }
+  if (noticeTimer) clearInterval(noticeTimer);
+  if (goalWakeTimer) clearInterval(goalWakeTimer);
   await o.onExit?.();
 }

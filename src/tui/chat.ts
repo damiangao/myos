@@ -6,14 +6,87 @@
  *
  * Built on pi-tui (pi's own UI library); no custom renderer.
  */
-import { CombinedAutocompleteProvider, Container, Editor, Markdown, MouseRegion, ProcessTerminal, ScrollView, SelectList, Spacer, Text, TuiAltScreen, TuiMainScreen, VStack, matchesKey } from '@earendil-works/pi-tui';
+import { CombinedAutocompleteProvider, Container, Editor, Markdown, MouseRegion, ProcessTerminal, ScrollView, SelectList, Spacer, Text, TuiAltScreen, TuiMainScreen, VStack, matchesKey, visibleWidth, type Component } from '@earendil-works/pi-tui';
 import { handleSlash, HELP } from './commands.ts';
-import { SLASH_COMMANDS, findFd, expandedCallSections, expandedSectionMeta, stageStatus, stageTitleLine, STAGE_RUNNING_FRAMES, sameStage, findToolResultTarget, finalTextAction, ctrlCAction, callState, callStateLabel, compactCallArgs, availableOutputText, outputTextLines, type ToolCallRec, type ToolCallState } from './interaction.ts';
+import { SLASH_COMMANDS, findFd, expandedCallSections, expandedSectionMeta, stageStatus, stageTitleLine, stageInlineMarker, displayPurpose, STAGE_RUNNING_FRAMES, sameStage, findToolResultTarget, finalTextAction, ctrlCAction, callState, callStateLabel, compactCallArgs, availableOutputText, outputTextLines, taskProgressLine, compactGoalStart, goalRoundDisplay, applyPanelProgress, applyPanelBackground, panelSummaryLine, panelPage, type ToolCallRec, type PanelTask } from './interaction.ts';
 import { installTuiKeybindings } from './keybindings.ts';
 import { Footer } from './footer.ts';
 import { addNote } from '../harness/feedback.ts';
-import type { ToolStateUpdate } from '../harness/stream.ts';
-import { editorThemeFor, terminalThemes, red, toolBlockBackground } from './theme.ts';
+import type { TaskProgress, ToolStateUpdate } from '../harness/stream.ts';
+import type { BackgroundJobInfo, BackgroundNotice } from '../harness/background.ts';
+import {
+  runGoalLoop,
+  type GoalAfterRoundResult, type GoalBackgroundWakeOutcome, type GoalCommandOutcome, type GoalNextRoundResult,
+  type GoalResumeOutcome, type GoalRoundOutcome, type GoalRoundTicket,
+} from '../harness/goal.ts';
+import { editorThemeFor, terminalThemes, red } from './theme.ts';
+
+/**
+ * Markdown progress text with an optional compact status marker appended to
+ * its last line. Keeping the marker on the same line keeps public progress
+ * and tool state compact and avoids an orphan status line.
+ *
+ * When the block carries a purposeless tool's marker it renders in
+ * action-only mode: a recap-prefixed progress sentence shows only its
+ * current action (the same display-only transform as a tool purpose).
+ * The stored text is never rewritten and the mode can be switched off,
+ * so the original sentence and any final answer stay verbatim.
+ */
+export class InlineStatusText implements Component {
+  private readonly markdown: Markdown;
+  private rawText: string;
+  private marker = '';
+  private actionOnly = false;
+  constructor(text: string, theme: any) {
+    this.rawText = text;
+    this.markdown = new Markdown(text, 1, 0, theme);
+  }
+  private displayText(text: string): string {
+    return this.actionOnly ? displayPurpose(text) : text;
+  }
+  setText(text: string): void {
+    this.rawText = text;
+    this.markdown.setText(this.displayText(text));
+  }
+  setActionOnly(enabled: boolean): void {
+    if (this.actionOnly === enabled) return;
+    this.actionOnly = enabled;
+    this.markdown.setText(this.displayText(this.rawText));
+  }
+  setMarker(marker: string): void {
+    if (this.marker === marker) return;
+    this.marker = marker;
+  }
+  invalidate(): void {
+    this.markdown.invalidate();
+  }
+  render(width: number): readonly string[] {
+    const marker = this.marker;
+    const reserve = marker ? visibleWidth(marker) + 1 : 0;
+    const contentWidth = Math.max(1, width - reserve);
+    const lines = this.markdown.render(contentWidth);
+    if (!marker || !lines.length) return lines;
+    let idx = -1;
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      if (lines[i]!.replace(/\x1b\[[0-9;]*m/g, '').trim()) { idx = i; break; }
+    }
+    if (idx < 0) return lines;
+    // Narrow screen: never let the marker wrap onto a line of its own.
+    // If the last text line cannot fit the marker within width, omit
+    // the marker for this render instead of showing a bare check.
+    const lastTrimmed = lines[idx]!.replace(/\s+$/, '');
+    if (visibleWidth(lastTrimmed) + 1 + visibleWidth(marker) > width) return lines;
+    const out = lines.map((line, i) => {
+      if (i === idx) {
+        const trimmed = line.replace(/\s+$/, '');
+        const used = visibleWidth(trimmed) + 1 + visibleWidth(marker);
+        return trimmed + ' ' + marker + ' '.repeat(Math.max(0, width - used));
+      }
+      return line + ' '.repeat(Math.max(0, width - visibleWidth(line)));
+    });
+    return out;
+  }
+}
 
 export interface ChatTuiOptions {
   /** Run in the main screen instead of the alt screen */
@@ -80,6 +153,16 @@ export interface ChatTuiOptions {
     compact: (instructions?: string) => Promise<string>;
     copy: () => Promise<string>;
     export: (dir?: string) => Promise<string>;
+    goal?: (args: string) => Promise<GoalCommandOutcome>;
+    goalNextRound?: () => Promise<GoalNextRoundResult>;
+    goalAfterRound?: (ticket: GoalRoundTicket, outcome: GoalRoundOutcome) => Promise<GoalAfterRoundResult>;
+    goalAbortRound?: (ticket: GoalRoundTicket | undefined, reason: string) => Promise<GoalAfterRoundResult>;
+    goalResumePending?: () => Promise<GoalResumeOutcome>;
+    goalBackgroundWake?: () => Promise<GoalBackgroundWakeOutcome>;
+    background?: (args: string) => Promise<string>;
+    backgroundNotices?: () => Promise<BackgroundNotice[]>;
+    /** Read-only background snapshot for the persistent subagent panel; never consumes notices. */
+    backgroundDelegates?: () => Promise<BackgroundJobInfo[]>;
   };
   /** Handle one message and return the final answer; onProgress streams deltas */
   ask: (
@@ -89,7 +172,9 @@ export interface ChatTuiOptions {
     onTool: (name: string, args?: string, callId?: string, purpose?: string, progress?: string, progressAppends?: boolean, state?: ToolStateUpdate) => void,
     onToolResult?: (name: string, text: string, isError: boolean, callId?: string) => void,
     display?: string,
-  ) => Promise<{ ok: boolean; text: string; note?: string }>;
+    askOpts?: { runId?: string; goalRound?: boolean },
+    onTask?: (task: TaskProgress) => void,
+  ) => Promise<{ ok: boolean; text: string; note?: string; status?: string; runId?: string; events?: readonly any[]; usage?: unknown }>;
   onExit?: () => void | Promise<void>;
 }
 
@@ -137,11 +222,93 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
   out.addChild(new Text(hint('Enter 发送 · Ctrl+Enter 换行（终端支持时）· Ctrl-C 中断，空闲时退出'), 1, 0));
   for (const h of opt.hints ?? []) out.addChild(new Text(warn(h), 1, 0));
 
+  // Persistent subagent panel: a compact view above the editor that only
+  // re-renders in place, so polling never rebuilds the editor or wipes a draft.
+  // Fold state and per-task detail expansion live here, not in the model state.
+  let panelTasks: PanelTask[] = [];
+  let panelCollapsed = false;
+  let panelTurn = 0;
+  let panelOffset = 0;
+  const panelExpanded = new Set<string>();
+  const panelDetailOffsets = new Map<string, number>();
+  const panelMaxLines = (): number => {
+    const rows = terminal.rows || 24;
+    if (rows <= 10) return 2;
+    if (rows <= 16) return 3;
+    if (rows <= 22) return 4;
+    return 6;
+  };
+  const panelBox = new Container();
+  const panelHeader = new Text(hint(panelSummaryLine([])), 1, 0);
+  const renderPanel = (): void => {
+    // No tasks yet: the panel stays hidden rather than printing an empty
+    // summary row below the waiting hint on every idle screen.
+    if (!panelTasks.length) {
+      for (const child of [...panelBox.children]) panelBox.removeChild(child);
+      return;
+    }
+    const width = terminal.columns || 80;
+    const maxLines = panelMaxLines();
+    const page = panelPage(panelTasks, {
+      collapsed: panelCollapsed,
+      expandedKeys: panelExpanded,
+      width: Math.max(10, width - 2),
+      maxLines,
+      offset: panelOffset,
+      detailOffsets: panelDetailOffsets,
+    });
+    panelOffset = page.offset;
+    const suffix = alt ? '（点击）' : '';
+    // Text has one column of padding each side; keep the header on one row.
+    const header = `${panelCollapsed ? '▸' : '▾'} ${panelSummaryLine(panelTasks, { width: Math.max(10, width - 14) })}${suffix}`;
+    panelHeader.setText(hint(header));
+    // Rebuild only this panel's rows; the editor component is never touched.
+    for (const child of [...panelBox.children]) panelBox.removeChild(child);
+    const click = (kind: 'fold' | 'task' | 'prev' | 'next' | 'dprev' | 'dnext', key?: string, advance?: number) => (event: any) => {
+      if (event.type !== 'click' || event.button !== 'left') return undefined;
+      if (kind === 'fold') panelCollapsed = !panelCollapsed;
+      else if (kind === 'task' && key) {
+        // One selected task owns the detail view; selecting another moves
+        // the selection, collapsing returns to the unchanged list page.
+        if (panelExpanded.has(key)) { panelExpanded.delete(key); panelDetailOffsets.delete(key); }
+        else { panelExpanded.clear(); panelExpanded.add(key); }
+      } else if (kind === 'prev') panelOffset = Math.max(0, page.offset - page.pageSize);
+      else if (kind === 'next') panelOffset = page.offset + page.pageSize;
+      else if ((kind === 'dprev' || kind === 'dnext') && key) {
+        // Advance by the lines this page actually showed: never skip a line.
+        const step = Math.max(1, advance ?? 1);
+        const cur = panelDetailOffsets.get(key) ?? 0;
+        panelDetailOffsets.set(key, Math.max(0, cur + (kind === 'dnext' ? step : -step)));
+      }
+      renderPanel();
+      tui.requestRender();
+      return { handled: true, render: true };
+    };
+    if (alt) {
+      panelBox.addChild(new MouseRegion(panelHeader, click('fold')));
+    } else {
+      panelBox.addChild(panelHeader);
+    }
+    // Lines after the summary (panelPage lines[0] is the same summary).
+    for (let i = 1; i < page.lines.length; i++) {
+      const text = page.lines[i]!;
+      const line = new Text(hint(text), 1, 0);
+      const taskKey = page.taskKeys[i];
+      const nav = page.nav[i];
+      const detailKey = page.detailKeys[i];
+      if (alt && taskKey) panelBox.addChild(new MouseRegion(line, click('task', taskKey)));
+      else if (alt && nav) panelBox.addChild(new MouseRegion(line, click(nav, detailKey ?? undefined, page.detailAdvance[i] ?? undefined)));
+      else panelBox.addChild(line);
+    }
+  };
+  renderPanel();
+
   let transcript: ScrollView | undefined;
   if (alt) {
     // As in pi's chat-viewport: scrollable transcript, fixed dock (editor + footer)
     transcript = new ScrollView(out, { follow: 'end', primary: true, overscroll: 'chain', scrollbar: 'auto' });
     const dock = new VStack([
+      { component: panelBox, shrink: 1, minSize: 0 },
       { component: editor, shrink: 1, minSize: 3 },
       { component: footer, shrink: 1, minSize: 0 },
     ]);
@@ -153,6 +320,7 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
   } else {
     // The main screen has no scroll layout engine: a ScrollView gets height 0 there, so stack plainly
     tui.addChild(out);
+    tui.addChild(panelBox);
     tui.addChild(editor);
     tui.addChild(footer);
   }
@@ -165,8 +333,19 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
 
   let busy = false;
   let ctl: AbortController | undefined;
+  let driveCtl: AbortController | undefined;
+  // The active turn's loader pin, shared so transcript lines added
+  // outside runAsk (Ctrl+O, busy and paste hints) also keep the
+  // waiting hint at the newest (last) position.
+  let pinActiveLoader: (() => void) | undefined;
+  let noticeTimer: ReturnType<typeof setInterval> | undefined;
+  let goalWakeTimer: ReturnType<typeof setInterval> | undefined;
+  let panelTimer: ReturnType<typeof setInterval> | undefined;
 
   const exit = async () => {
+    if (noticeTimer) clearInterval(noticeTimer);
+    if (goalWakeTimer) clearInterval(goalWakeTimer);
+    if (panelTimer) clearInterval(panelTimer);
     await opt.onExit?.();
     tui.stop();
     process.exit(0);
@@ -277,7 +456,6 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
     header: Text;
     details: Text;
     expanded: boolean;
-    bgStatus?: string;
   };
   type ToolGroup = {
     name: string;
@@ -288,8 +466,10 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
     expanded: boolean;
     advanced: boolean;
     settled: boolean;
-    /** Last status painted into the block background, so a per-second tick only repaints on a real change. */
-    bgStatus?: string;
+    /** Preceding public progress line carrying this stage's compact marker, when present. */
+    inlineHost?: InlineStatusText;
+    /** Detaches the inline host when a late purpose takes over the stage title. */
+    inlineDetach?: () => void;
   };
   const toolGroups: ToolGroup[] = [];
   let toolsExpanded = false;
@@ -322,12 +502,12 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
     }
     return rawLines.map((l) => hint(l));
   };
-  const callMetaText = (call: ToolCallRec, state: ToolCallState, frame?: string): string => {
+  const callMetaText = (call: ToolCallRec): string => {
     if (call.result) {
       const section = expandedCallSections(call.name, [call])[0];
       return section ? expandedSectionMeta(section) : 'pending';
     }
-    return [call.callId ? `id=${call.callId}` : undefined, callStateLabel(state, frame)].filter(Boolean).join(' ');
+    return call.callId ? `id=${call.callId}` : '';
   };
   const styleCallHeader = (call: ToolCallRec, expanded: boolean, g: ToolGroup, frame: string): string => {
     const state = callState(call, { settled: g.settled, advanced: g.advanced });
@@ -344,47 +524,65 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
     if (state.droppedBytes !== undefined) call.droppedBytes = state.droppedBytes;
   };
   const renderCallView = (g: ToolGroup, view: ToolCallView, frame = currentFrame()): void => {
-    const status = stageStatus(g.calls, { settled: g.settled, advanced: g.advanced });
-    if (view.bgStatus !== status) {
-      const bg = toolBlockBackground(themes.appearance, status);
-      view.header.setCustomBgFn(bg);
-      view.details.setCustomBgFn(bg);
-      view.bgStatus = status;
-    }
-    if (!g.expanded) {
-      view.header.setText('');
-      view.details.setText('');
-      return;
-    }
     const call = view.rec;
     const state = callState(call, { settled: g.settled, advanced: g.advanced });
-    view.header.setText(styleCallHeader(call, view.expanded, g, frame));
     const available = availableOutputText(call);
     const lines = available !== undefined ? outputLinesFor(call, call.name, call.args, available) : [];
+    const preview = lines.slice(-4);
+    if (!g.expanded) {
+      view.header.setText('');
+      // Completed tools stay collapsed; only in-flight and failed calls keep
+      // their latest four lines visible without requiring an expansion click.
+      if (state === 'running' || state === 'failed') {
+        view.details.setText(preview.length ? preview.map((l) => `   ${l}`).join('\n') : '');
+      } else {
+        view.details.setText('');
+      }
+      return;
+    }
+    view.header.setText(styleCallHeader(call, view.expanded, g, frame));
     if (view.expanded) {
-      const out = [`  ${hint(callMetaText(call, state, frame))}`];
+      const meta = callMetaText(call);
+      const out = meta ? [`  ${hint(meta)}`] : [];
       if (lines.length) for (const l of lines) out.push(`   ${l}`);
       else if (call.result) out.push(`   ${hint('(无文本输出)')}`);
       view.details.setText(out.join('\n'));
-    } else {
-      const preview = available !== undefined ? lines.slice(-4) : [];
-      if (preview.length) view.details.setText(preview.map((l) => `   ${l}`).join('\n'));
-      else view.details.setText(available !== undefined && call.result ? `   ${hint('(无文本输出)')}` : '');
+      return;
     }
+    if (state === 'running' || state === 'failed') {
+      if (preview.length) view.details.setText(preview.map((l) => `   ${l}`).join('\n'));
+      else view.details.setText(state === 'failed' && call.result ? `   ${hint('(无文本输出)')}` : '');
+      return;
+    }
+    view.details.setText('');
   };
   const renderGroup = (g: ToolGroup, frame = currentFrame()): void => {
     const status = stageStatus(g.calls, { settled: g.settled, advanced: g.advanced });
-    const line = stageTitleLine(g.name, g.calls, {
-      settled: g.settled,
-      advanced: g.advanced,
-      frame,
-    });
-    if (line.includes(' failed')) g.title.setText(errorStyle(line));
-    else g.title.setText(phaseStyle(line));
-    // The stage block background follows its observable status; only repaint on change.
-    if (g.bgStatus !== status) {
-      g.title.setCustomBgFn(toolBlockBackground(themes.appearance, status));
-      g.bgStatus = status;
+    const failed = g.calls.filter((c) => c.result?.isError).length;
+    if (g.inlineHost) {
+      // No separate title line: while collapsed the marker rides the
+      // preceding progress line; while expanded the per-call headers
+      // carry the markers, so the same call never shows two checks.
+      g.title.setText('');
+      if (g.expanded) {
+        g.inlineHost.setMarker('');
+      } else {
+        const marker = stageInlineMarker(status, { frame, failed });
+        g.inlineHost.setMarker(status === 'failed' ? errorStyle(marker) : hint(marker));
+      }
+    } else {
+      // Collapsed, the title is the purpose or the real tool name
+      // with one small marker and stays clickable; expanded, it is
+      // that same heading without a marker, and the call headers
+      // below carry the only checks.
+      const line = stageTitleLine(g.name, g.calls, {
+        settled: g.settled,
+        advanced: g.advanced,
+        frame,
+        expanded: g.expanded,
+      });
+      if (!g.expanded && status === 'failed') g.title.setText(errorStyle(line));
+      else g.title.setText(phaseStyle(line));
     }
     for (const view of g.callViews) renderCallView(g, view, frame);
   };
@@ -526,12 +724,53 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
     tui.requestRender();
   };
 
-  const runAsk = async (text: string, display?: string) => {
-    out.addChild(new Text(hint('你 ▸ ') + (display ?? text).slice(0, 200), 1, 0));
-    const live = new Markdown('', 1, 0, mdTheme);
-    out.addChild(live);
+  const printLine = (message?: string) => {
+    out.addChild(new Text(hint(message ?? '不支持'), 1, 0));
+    pinActiveLoader?.();
+    void refreshStatus();
+    return message ?? '不支持';
+  };
+
+  const runAsk = async (text: string, display?: string, askOpts?: { runId?: string; goalRound?: boolean }, outerSignal?: AbortSignal) => {
+    // Each turn is a fresh identity scope for foreground tasks: the same
+    // slot name in a later turn must never overwrite an earlier task.
+    panelTurn += 1;
+    const turn = panelTurn;
+    const shownDisplay = askOpts?.goalRound && display ? goalRoundDisplay(display) : (display ?? text);
+    // A goal first round has no echo line: the compact startup line
+    // already names the objective (goalRoundDisplay returns '').
+    if (shownDisplay) out.addChild(new Text(hint('你 ▸ ') + shownDisplay.slice(0, 200), 1, 0));
+    const taskContainer = new Container();
+    out.addChild(taskContainer);
+    type TextBlock = { kind: 'text'; comp: Component; view: InlineStatusText; text: string; spacer?: Spacer; group?: ToolGroup };
+    type Block = TextBlock | { kind: 'tool'; group: ToolGroup };
+    const makeTextBlock = (initial: string): TextBlock => {
+      const view = new InlineStatusText(initial, mdTheme);
+      const block: TextBlock = { kind: 'text', comp: view, view, text: initial };
+      if (alt) {
+        block.comp = new MouseRegion(view, (event) => {
+          if (event.type !== 'click' || event.button !== 'left') return undefined;
+          const g = block.group;
+          if (!g || g.inlineHost !== view) return undefined;
+          if (transcript) transcript.scrollTo(transcript.scrollTop, { disableFollow: true });
+          g.expanded = !g.expanded;
+          renderGroup(g);
+          tui.requestRender();
+          return { handled: true, render: true };
+        });
+      }
+      return block;
+    };
+    const liveBlock = makeTextBlock('');
+    out.addChild(liveBlock.comp);
     const loader = new Text(hint(`${STAGE_RUNNING_FRAMES[0]} 思考中…`), 1, 0);
     out.addChild(loader);
+    const pinLoader = () => {
+      if (!out.children.includes(loader) || out.children[out.children.length - 1] === loader) return;
+      out.removeChild(loader);
+      out.addChild(loader);
+    };
+    pinActiveLoader = pinLoader;
     // Show elapsed seconds: without it, "thinking" and "hung" look identical.
     // Before any progress arrives, say what we are waiting on (upstream silence), not just "thinking".
     const startedAt = Date.now();
@@ -551,13 +790,20 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
         : `思考中… ${secs}s（Ctrl-C 可中断）`;
       const frame = STAGE_RUNNING_FRAMES[Math.floor(now / 1000) % STAGE_RUNNING_FRAMES.length];
       loader.setText(hint(`${frame} ${message}`));
+      pinLoader();
       // Re-render every stage each tick so the executing stage's marker
       // keeps rotating; settled stages keep identical text and cost
       // nothing (Text.setText ignores unchanged text).
       renderToolBlocks();
     }, 1000);
-    ctl = new AbortController();
-    ctl.signal.addEventListener('abort', () => {
+    const turnCtl = new AbortController();
+    ctl = turnCtl;
+    const onOuterAbort = () => turnCtl.abort();
+    if (outerSignal) {
+      if (outerSignal.aborted) turnCtl.abort();
+      else outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+    turnCtl.signal.addEventListener('abort', () => {
       clearInterval(tick);
       loader.setText(warn('正在中断…'));
       tui.requestRender();
@@ -567,8 +813,7 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
     // Text appends to the last text block (a new block after tools); each tool call
     // creates its placeholder in place, and results fill it by call id so the final
     // answer never overwrites earlier segments.
-    type Block = { kind: 'text'; comp: Markdown; text: string; spacer?: Spacer } | { kind: 'tool'; group: ToolGroup };
-    const blocks: Block[] = [{ kind: 'text', comp: live, text: '' }];
+    const blocks: Block[] = [liveBlock];
     // Pairing scope is this turn only: groups also accumulate in toolGroups
     // for the Ctrl+O view, but a later turn must never fill an earlier
     // turn's pending calls (and vice versa).
@@ -595,20 +840,21 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
           out.addChild(spacer);
           supersedeEarlier();
         }
-        const comp = new Markdown('', 1, 0, mdTheme);
-        out.addChild(comp);
-        const created = { kind: 'text' as const, comp, text: '', spacer };
+        const created = makeTextBlock('');
+        created.spacer = spacer;
+        out.addChild(created.comp);
         blocks.push(created);
         lastText = created;
       }
       lastText.text += delta;
-      lastText.comp.setText(lastText.text);
+      lastText.view.setText(lastText.text);
+      pinLoader();
     };
     // Public text a fast round missed live: shown once, in its own
     // segment before the tool. It never becomes lastText, so the
     // committed answer still reconciles only against the trailing
     // segment and moveFinalToEnd still orders progress < tool < answer.
-    const showProgress = (progress: string, beforeToolGroup?: ToolGroup, progressAppends?: boolean) => {
+    const showProgress = (progress: string, beforeToolGroup?: ToolGroup, progressAppends?: boolean): TextBlock | undefined => {
       if (progressAppends) {
         // The unsent suffix of a partly streamed sentence: continue
         // the text segment that carried its prefix, verbatim, so the
@@ -619,22 +865,35 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
           : blocks.length - 1;
         const target = idx >= 0 ? blocks[idx] : undefined;
         if (target && target.kind === 'text' && target.text.trim()) {
+          if (!progress || target.text.endsWith(progress)) {
+            noteProgress(target.text.trim());
+            return target;
+          }
           target.text += progress;
-          target.comp.setText(target.text);
+          target.view.setText(target.text);
           noteProgress(target.text.trim());
-          return;
+          return target;
         }
       }
       const text = progress.trim();
-      if (!text) return;
-      noteProgress(text);
-      const comp = new Markdown(text, 1, 0, mdTheme);
-      const block: Block = { kind: 'text', comp, text };
+      if (!text) return undefined;
       const beforeIdx = beforeToolGroup ? blocks.findIndex((b) => b.kind === 'tool' && b.group === beforeToolGroup) : -1;
+      const prevIdx = beforeIdx >= 0 ? beforeIdx - 1 : blocks.length - 1;
+      const prev = prevIdx >= 0 ? blocks[prevIdx] : undefined;
+      if (prev && prev.kind === 'text') {
+        const prevText = prev.text.trim();
+        if (prevText === text || prevText.endsWith(text)) {
+          noteProgress(prevText);
+          return prev;
+        }
+      }
+      noteProgress(text);
+      const block = makeTextBlock(text);
       if (beforeIdx < 0) {
-        out.addChild(comp);
+        out.addChild(block.comp);
         blocks.push(block);
-        return;
+        pinLoader();
+        return block;
       }
       blocks.splice(beforeIdx, 0, block);
       const tail = blocks.slice(beforeIdx + 1);
@@ -642,11 +901,28 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
         if (b.kind === 'text') { if (b.spacer) out.removeChild(b.spacer); out.removeChild(b.comp); }
         else out.removeChild(b.group.comp);
       }
-      out.addChild(comp);
+      out.addChild(block.comp);
       for (const b of tail) {
         if (b.kind === 'text') { if (b.spacer) out.addChild(b.spacer); out.addChild(b.comp); }
         else out.addChild(b.group.comp);
       }
+      pinLoader();
+      return block;
+    };
+    // Fold a purposeless stage's marker onto a descriptive progress
+    // block. Binding is display-only: the block keeps its original
+    // text, rendered action-only while it carries the marker.
+    const bindInlineHost = (group: ToolGroup, host: TextBlock | undefined): void => {
+      if (!host || group.inlineHost || host.group) return;
+      if (group.calls.some((c) => c.purpose)) return;
+      group.inlineHost = host.view;
+      host.group = group;
+      host.view.setActionOnly(true);
+      group.inlineDetach = () => {
+        if (host.group === group) host.group = undefined;
+        host.view.setActionOnly(false);
+        host.view.setMarker('');
+      };
     };
     // Late results land in tool blocks that already sit before the final text segment.
     const moveFinalToEnd = () => {
@@ -657,6 +933,7 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
       if (lastText.spacer) { out.removeChild(lastText.spacer); out.addChild(lastText.spacer); }
       out.removeChild(lastText.comp);
       out.addChild(lastText.comp);
+      pinLoader();
     };
     // One block per stage. In fullscreen the persistent title sits in a
     // MouseRegion that handles only a left click (toggle this stage) and
@@ -678,6 +955,14 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
         advanced: false,
         settled: false,
       };
+      // A purposeless tool round after public progress folds its compact
+      // status marker onto that progress line instead of adding an orphan
+      // status line beneath it. A late unmatched result rebinds the same
+      // way; with no descriptive progress block at all the stage title
+      // itself names the tool, so its marker is never a bare orphan.
+      const prev = blocks[blocks.length - 1];
+      const host = !call.purpose && prev && prev.kind === 'text' && prev.text.trim() ? prev : undefined;
+      bindInlineHost(group, host);
       if (alt) {
         comp.addChild(new MouseRegion(title, (event) => {
           if (event.type !== 'click' || event.button !== 'left') return undefined;
@@ -697,14 +982,32 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
       renderGroup(group);
       out.addChild(comp);
       blocks.push({ kind: 'tool', group });
+      pinLoader();
       return group;
     };
+    const taskViews = new Map<string, Text>();
+    const onTask = (task: TaskProgress) => {
+      const key = `${task.callId ?? ''}:${task.index}:${task.id}`;
+      const line = taskProgressLine(task);
+      noteProgress(`${task.id} ${task.phase}`);
+      panelTasks = applyPanelProgress(panelTasks, task, turn);
+      renderPanel();
+      const existing = taskViews.get(key);
+      if (existing) existing.setText(hint(line));
+      else {
+        const view = new Text(hint(line), 1, 0);
+        taskViews.set(key, view);
+        taskContainer.addChild(view);
+      }
+      tui.requestRender();
+    };
+    let result: Awaited<ReturnType<ChatTuiOptions['ask']>>;
     try {
       const r = await opt.ask(text, (delta) => {
         noteProgress('收到模型文本');
         appendText(delta);
         tui.requestRender();
-      }, ctl.signal, (name, args, callId, purpose, progress, progressAppends, state) => {
+      }, turnCtl.signal, (name, args, callId, purpose, progress, progressAppends, state) => {
         noteProgress(purpose ?? progress ?? '处理中…');
         // A rescan may fill arguments/purpose, and live state updates the
         // same record in place by call id instead of creating a second block.
@@ -713,9 +1016,22 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
             const existing = g.calls.find((c) => c.callId === callId);
             if (existing) {
               if (args) existing.args = args;
-              if (purpose) existing.purpose = purpose;
+              if (purpose) {
+                existing.purpose = purpose;
+                if (g.inlineHost) {
+                  g.inlineDetach?.();
+                  g.inlineHost = undefined;
+                  g.inlineDetach = undefined;
+                }
+              }
               applyToolState(existing, state);
-              if (progress && !existing.progress) { existing.progress = progress; showProgress(progress, g, progressAppends); }
+              if (progress && !existing.progress) {
+                existing.progress = progress;
+                // A late progress backfill rebinds the marker onto the
+                // progress block it just placed before this stage, so a
+                // purposeless stage never keeps a bare marker line.
+                bindInlineHost(g, showProgress(progress, g, progressAppends));
+              }
               renderGroup(g);
               tui.requestRender();
               return;
@@ -771,11 +1087,13 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
           const owner = turnGroups.find((g) => g.calls.includes(found));
           if (owner) renderGroup(owner);
         } else {
-          // A result with no matching call (fast tool missed by the watch) gets its own block.
+          // A result with no matching call (fast tool missed by the watch) gets its own block,
+          // rebound onto descriptive progress when present and naming the tool when none is.
           createGroup(name, { callId, name, result: { text: toolText, isError } });
         }
         tui.requestRender();
-      }, display);
+      }, display, askOpts, onTask);
+      result = r;
       // Watch updates may lag behind the committed answer: align only the
       // trailing (post-tool) segment, never a pre-tool progress segment, so
       // a final answer that arrived partially before a tool is not split.
@@ -786,25 +1104,52 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
         if (action.kind === 'append') appendText(action.text);
         else if (action.kind === 'replace' && last && last.kind === 'text') {
           last.text = r.text;
-          last.comp.setText(r.text);
+          last.view.setText(r.text);
           lastText.text = r.text;
         } else if (action.kind === 'replace') appendText(action.text);
         moveFinalToEnd();
       }
-      if (r.note) out.addChild(new Text(hint(r.note), 1, 0));
+      if (r.note) { out.addChild(new Text(hint(r.note), 1, 0)); pinLoader(); }
       // A failed turn must not eat the user's input: put it back for a retry or edit.
       // Slash commands are not restored: the user just ran them, and appending
       // their next text would corrupt it into an unknown command.
       if (!r.ok && !(display ?? text).startsWith('/') && !editor.getText()) editor.setText(display ?? text);
     } finally {
       clearInterval(tick);
-      ctl = undefined;
+      if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort);
+      if (ctl === turnCtl) ctl = undefined;
+      if (pinActiveLoader === pinLoader) pinActiveLoader = undefined;
       // The turn is over: a stage still without a paired result was
       // interrupted, never a success. Late results (if any) still flip
       // their stage to done/failed through the pairing above.
       for (const g of turnGroups) { g.settled = true; renderGroup(g); }
       out.removeChild(loader);
       await refreshStatus();
+    }
+    return result!;
+  };
+
+  /** Print a goal command result and, when requested, drive host continuation rounds. */
+  const driveGoal = async (outcome: GoalCommandOutcome | GoalResumeOutcome) => {
+    if (outcome.text) printLine(compactGoalStart(outcome.text));
+    if (!outcome.run) return;
+    if (!opt.ctx?.goalNextRound || !opt.ctx.goalAfterRound || !opt.ctx.goalAbortRound) {
+      printLine('目标控制不可用');
+      return;
+    }
+    // The controller covers the whole drive lifecycle, including the gap
+    // between a finished ask and the next ticket, so Ctrl-C there cancels
+    // instead of being swallowed or exiting.
+    const controller = new AbortController();
+    driveCtl = controller;
+    try {
+      await runGoalLoop({
+        goalNextRound: opt.ctx.goalNextRound,
+        goalAfterRound: opt.ctx.goalAfterRound,
+        goalAbortRound: opt.ctx.goalAbortRound,
+      }, async (prompt, display, askOpts) => runAsk(prompt, display, askOpts, controller.signal), (line) => printLine(line), controller.signal);
+    } finally {
+      if (driveCtl === controller) driveCtl = undefined;
     }
   };
 
@@ -816,6 +1161,7 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
     if (busy) {
       editor.setText?.(text);
       out.addChild(new Text(hint('（还在忙上一条：内容已放回输入框，稍后回车再发）'), 1, 0));
+      pinActiveLoader?.();
       tui.requestRender();
       return;
     }
@@ -826,6 +1172,7 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
     try {
       const show = (message?: string) => {
         out.addChild(new Text(hint(message ?? '不支持'), 1, 0));
+        pinActiveLoader?.();
         void refreshStatus();
         return message ?? '不支持';
       };
@@ -864,6 +1211,14 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
         compact: async (i) => show(await opt.ctx?.compact(i)),
         copy: async () => show(await opt.ctx?.copy()),
         export: async (d) => show(await opt.ctx?.export(d)),
+        goal: async (args) => {
+          const outcome = await opt.ctx?.goal?.(args);
+          if (!outcome) { printLine('不支持'); return; }
+          await driveGoal(outcome);
+        },
+        delegate: async (args) => {
+          show(await opt.ctx?.background?.(args));
+        },
         note: (text) => {
           if (!text) { show('用法：/note 这里少了分页'); return; }
           const r = addNote({ home: opt.home, text });
@@ -888,6 +1243,7 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
         if (!img || !img.length) return;
         opt.onImage?.(new Uint8Array(img));
         out.addChild(new Text(hint(`[图片] 已贴入 ${Math.round(img.length / 1024)} KB，随下一条消息发出`), 1, 0));
+        pinActiveLoader?.();
         tui.requestRender();
       })();
       return { consume: true };
@@ -902,11 +1258,14 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
       }
       renderToolBlocks();
       out.addChild(new Text(hint(toolsExpanded ? '（工具输出已展开，Ctrl+O 收起）' : '（工具输出已收起）'), 1, 0));
+      pinActiveLoader?.();
       return { consume: true };
     }
     if (!matchesKey(data, 'ctrl+c')) return;
-    if (ctrlCAction(Boolean(ctl)) === 'abort') ctl?.abort();
-    else if (!busy) void editor.onSubmit?.('/exit');
+    if (ctrlCAction(Boolean(ctl || driveCtl)) === 'abort') {
+      if (ctl) ctl.abort();
+      else driveCtl?.abort();
+    } else if (!busy) void editor.onSubmit?.('/exit');
     return { consume: true };
   });
 
@@ -932,6 +1291,103 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
   out.addChild(new Text(hint('（会话已就绪）'), 1, 0));
   // A resumed session may carry a different thinking level than the profile default: refresh at startup
   void refreshStatus();
+  // A reopened session may carry a confirmed pending goal between rounds:
+  // drive it once through the same host loop, bounded by persisted quota.
+  if (opt.ctx?.goalResumePending) {
+    void (async () => {
+      let locked = false;
+      try {
+        const outcome = await opt.ctx!.goalResumePending!();
+        if (outcome?.run) { busy = true; locked = true; }
+        if (outcome?.run || outcome?.text) await driveGoal(outcome);
+      } catch (e) {
+        printLine(red('失败：') + String((e as Error).message).slice(0, 300));
+      } finally {
+        if (locked) { busy = false; tui.requestRender(); }
+      }
+    })();
+  }
+
+  // Background job completion notices land in the transcript while idle.
+  if (opt.ctx?.backgroundNotices) {
+    let noticeBusy = false;
+    noticeTimer = setInterval(async () => {
+      if (noticeBusy || busy || ctl || driveCtl) return;
+      noticeBusy = true;
+      try {
+        for (const notice of await opt.ctx!.backgroundNotices!()) {
+          out.addChild(new Text(hint(notice.text), 1, 0));
+          tui.requestRender();
+        }
+      } catch { /* polling must never break the TUI */ } finally {
+        noticeBusy = false;
+      }
+    }, 300);
+    noticeTimer.unref?.();
+  }
+
+  // A goal waiting on background delegates wakes once when all succeeded.
+  // Waiting leaves the editor free: foreground input pauses the goal through
+  // the normal new-input path before this timer's next eligible tick.
+  if (opt.ctx?.goalBackgroundWake) {
+    let wakeBusy = false;
+    let pendingWake: { wake: boolean; text?: string } | undefined;
+    goalWakeTimer = setInterval(async () => {
+      if (wakeBusy || busy || ctl || driveCtl) return;
+      wakeBusy = true;
+      try {
+        let wake: GoalBackgroundWakeOutcome;
+        if (pendingWake) {
+          wake = pendingWake;
+          pendingWake = undefined;
+        } else {
+          wake = await opt.ctx!.goalBackgroundWake!();
+        }
+        if (busy || ctl || driveCtl) {
+          if (wake.wake || wake.text) pendingWake = wake;
+          return;
+        }
+        if (wake.wake) {
+          busy = true;
+          try { await driveGoal({ run: true, ...(wake.text ? { text: wake.text } : {}) }); } finally { busy = false; tui.requestRender(); }
+        } else if (wake.text) {
+          printLine(wake.text);
+        }
+      } catch { /* wake polling must never break the TUI */ } finally {
+        wakeBusy = false;
+      }
+    }, 300);
+    goalWakeTimer.unref?.();
+  }
+
+  // Panel polling reads only the background snapshot: it never consumes
+  // notices and never wakes the goal, so it cannot add a model request.
+  // It runs while busy too, so background updates land during a long turn.
+  {
+    let panelBusy = false;
+    // Skip the repaint entirely when nothing changed: a blind full render
+    // every 500ms can land between a mouse press and its release.
+    let lastSignature = '';
+    panelTimer = setInterval(async () => {
+      if (panelBusy) return;
+      panelBusy = true;
+      try {
+        if (opt.ctx?.backgroundDelegates) {
+          panelTasks = applyPanelBackground(panelTasks, await opt.ctx.backgroundDelegates());
+        }
+        const signature = panelTasks.length
+          ? `${panelTasks.length}:${panelCollapsed}:${panelOffset}:${[...panelExpanded].join(',')}:${panelTasks.map((t) => `${t.key}:${t.status}:${t.endedAt ?? 0}`).join('|')}:${Math.floor(Date.now() / 1000)}`
+          : '';
+        if (signature === lastSignature) return;
+        lastSignature = signature;
+        renderPanel();
+        tui.requestRender();
+      } catch { /* panel polling must never break the TUI */ } finally {
+        panelBusy = false;
+      }
+    }, 500);
+    panelTimer.unref?.();
+  }
 
   if (opt.trust) void askTrust(opt.trust);
 

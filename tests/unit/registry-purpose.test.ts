@@ -40,6 +40,12 @@ test('PURPOSE_RULE：给出工具清单反例，要求自然语言描述任务',
   assert.ok(PURPOSE_RULE.includes('自然语言'), PURPOSE_RULE);
 });
 
+test('PURPOSE_RULE：只写当前动作，不写已完成回顾前缀', () => {
+  assert.ok(PURPOSE_RULE.includes('只写当前动作'), PURPOSE_RULE);
+  assert.ok(PURPOSE_RULE.includes('已摸清 Goal 的费用字段，正在查找子代理费用该从哪累加'), PURPOSE_RULE);
+  assert.ok(PURPOSE_RULE.includes('【目的】查找子代理费用该从哪累加'), PURPOSE_RULE);
+});
+
 test('bindPurposes binds public progress from the committed round without reading thinking', () => {
   const bindings = new Map<string, string>();
   const progress = new Map<string, string>();

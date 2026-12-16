@@ -9,7 +9,7 @@
  * Without that boundary, a turn that calls no tools still records the previous turn's tools —
  * and the tool sequence is the input for attribution and solidification later.
  */
-import { purposeOf, publicProgressOf, toolSourceKey } from './stream.ts';
+import { delegateCallTaskMeta, purposeOf, publicProgressOf, toolSourceKey } from './stream.ts';
 export interface TranscriptEntry {
   id?: string;
   model?: readonly unknown[];
@@ -93,7 +93,7 @@ export type ToolEvent =
   // A call carries the public purpose sentence of its own message when
   // the model wrote one: only text in the same message
   // binds, never a neighbouring round's sentence.
-  | { kind: 'call'; callId?: string; sourceKey?: string; name: string; args: string; purpose?: string; progress?: string }
+  | { kind: 'call'; callId?: string; sourceKey?: string; name: string; args: string; purpose?: string; progress?: string; taskCount?: number; taskIds?: string[]; taskFingerprints?: string[] }
   | { kind: 'result'; callId?: string; name: string; text: string; isError: boolean; blocks: string[] };
 
 /**
@@ -154,6 +154,7 @@ export function toolEventsFrom(entries: readonly TranscriptEntry[], sinceId?: st
           const carryProgress = Boolean(progress && !progressCarried);
           if (carryProgress) progressCarried = true;
           const sourceKey = toolSourceKey((it as any)?.id, mi, bi);
+          const meta = String(b.name) === 'delegate' ? delegateCallTaskMeta(b.arguments ?? {}) : undefined;
           one.push({
             kind: 'call',
             callId: b.id ? String(b.id) : undefined,
@@ -162,6 +163,7 @@ export function toolEventsFrom(entries: readonly TranscriptEntry[], sinceId?: st
             args: JSON.stringify(b.arguments ?? {}).slice(0, 500),
             ...(purpose ? { purpose } : {}),
             ...(carryProgress ? { progress } : {}),
+            ...(meta ? { taskCount: meta.taskCount, taskIds: meta.taskIds, taskFingerprints: meta.taskFingerprints } : {}),
           });
         }
       }

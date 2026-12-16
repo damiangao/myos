@@ -222,21 +222,36 @@ test('stageStatus and stageTitleLine distinguish running, awaiting, done, failed
   const mixed = [...failed, { name: 'bash', purpose: '核对三份配置文件的来源' }];
   // Only the current stage of a live turn is running.
   assert.equal(stageStatus(pending), 'running');
-  assert.match(stageTitleLine('read', pending, { frame: STAGE_RUNNING_FRAMES[0] }), /◐ 核对三份配置文件的来源（执行中）/);
+  assert.equal(stageTitleLine('read', pending, { frame: STAGE_RUNNING_FRAMES[0] }), '◐ 核对三份配置文件的来源');
   // A superseded stage whose result has not paired yet is awaiting, not done.
   assert.equal(stageStatus(pending, { advanced: true }), 'awaiting');
-  assert.match(stageTitleLine('read', pending, { advanced: true }), /核对三份配置文件的来源（结果待回填）/);
+  assert.equal(stageTitleLine('read', pending, { advanced: true }), '… 核对三份配置文件的来源');
   assert.ok(!stageTitleLine('read', pending, { advanced: true }).includes('已完成'), 'unconfirmed results must not pretend success');
   // Once the turn ends, the same stage is interrupted instead.
   assert.equal(stageStatus(pending, { settled: true }), 'interrupted');
-  assert.match(stageTitleLine('read', pending, { settled: true }), /核对三份配置文件的来源（中断）/);
+  assert.equal(stageTitleLine('read', pending, { settled: true }), '⏸ 核对三份配置文件的来源');
   // Paired results decide done/failed regardless of the flags.
   assert.equal(stageStatus(done), 'done');
-  assert.match(stageTitleLine('read', done), /✓ 核对三份配置文件的来源（已完成）/);
+  assert.equal(stageTitleLine('read', done), '✓ 核对三份配置文件的来源');
+  assert.ok(!stageTitleLine('read', done).includes('已完成'), 'completed stages use a compact marker, not a verbose status word');
   assert.equal(stageStatus(done, { advanced: true, settled: true }), 'done');
   assert.equal(stageStatus(failed), 'failed');
-  assert.match(stageTitleLine('read', failed), /✗ 核对三份配置文件的来源 failed/);
+  assert.equal(stageTitleLine('read', failed), '✗ 核对三份配置文件的来源 failed');
   assert.equal(stageStatus(mixed), 'failed', 'a paired failure is never hidden behind running');
+  // A purposeless stage names its real tool with one small marker in
+  // every state: a bare marker alone would identify no call at all.
+  assert.equal(stageTitleLine('read', [{ name: 'read' }], { frame: STAGE_RUNNING_FRAMES[0] }), '◐ read');
+  assert.equal(stageTitleLine('read', [{ name: 'read' }], { advanced: true }), '… read');
+  assert.equal(stageTitleLine('read', [{ name: 'read' }], { settled: true }), '⏸ read');
+  assert.equal(stageTitleLine('read', [{ name: 'read', result: { text: 'ok', isError: false } }]), '✓ read');
+  assert.equal(stageTitleLine('read', [{ name: 'read', result: { text: 'boom', isError: true } }]), '✗ read failed');
+  for (const line of [
+    stageTitleLine('read', [{ name: 'read' }]),
+    stageTitleLine('read', [{ name: 'read', result: { text: 'ok', isError: false } }]),
+  ]) {
+    assert.ok(!line.includes('处理中') && !line.includes('已完成'), `purposeless title carries no separate verbose status: ${line}`);
+    assert.ok(line.trim() !== '✓' && line.trim() !== '◐', `purposeless title is never a bare marker: ${line}`);
+  }
   // Titles still name no tool, path or statistic and invent no percentage.
   for (const line of [stageTitleLine('read', pending), stageTitleLine('read', pending, { advanced: true }), stageTitleLine('read', done), stageTitleLine('read', failed)]) {
     assert.ok(!/read|bash|lines|bytes|%/.test(line), `status title must stay tool-free and percentage-free: ${line}`);
@@ -271,10 +286,12 @@ test('callState never reports success before a result and labels live states', a
   assert.equal(callState({ name: 'read', result: { text: 'ok', isError: false } }), 'done');
   assert.equal(callState({ name: 'read', result: { text: 'boom', isError: true } }), 'failed');
   assert.equal(callState({ name: 'read', result: { text: 'ok', isError: false } }, { settled: true }), 'done');
-  assert.match(callStateLabel('running', STAGE_RUNNING_FRAMES[1]), /◓ 执行中/);
-  assert.equal(callStateLabel('done'), '✓ 已完成');
-  assert.equal(callStateLabel('failed'), 'failed');
-  assert.equal(callStateLabel('awaiting'), '等待结果');
+  assert.equal(callStateLabel('running', STAGE_RUNNING_FRAMES[1]), '◓');
+  assert.equal(callStateLabel('done'), '✓');
+  assert.equal(callStateLabel('failed'), '✗ failed');
+  assert.equal(callStateLabel('awaiting'), '…');
+  assert.equal(callStateLabel('pending'), '…');
+  assert.equal(callStateLabel('interrupted'), '⏸');
 });
 
 // Each call header carries its parameters and individual live status;
@@ -284,7 +301,7 @@ test('callHeaderText shows parameters and per-call status, compact vs full args'
   const longArgs = JSON.stringify({ path: 'a.ts', content: 'x'.repeat(200) });
   const collapsed = callHeaderText({ name: 'write', args: longArgs, callId: 'w1', liveStatus: 'running' }, { expanded: false });
   assert.ok(collapsed.startsWith('⏺ write '), collapsed);
-  assert.ok(collapsed.includes('执行中'), collapsed);
+  assert.match(collapsed, /[◐◓◑◒]/, 'running header carries a compact rotating marker');
   assert.ok(collapsed.includes('…'), 'collapsed header compacts long arguments');
   const expanded = callHeaderText({ name: 'write', args: longArgs, callId: 'w1', liveStatus: 'running' }, { expanded: true });
   assert.ok(expanded.includes(longArgs), 'expanded header shows full arguments');
@@ -343,4 +360,124 @@ test('Ctrl+Enter is installed as an editor newline binding', async () => {
   assert.ok(kb.matches('\x1b[27;5;13~', 'tui.input.newLine'), 'xterm modifyOtherKeys Ctrl+Enter inserts a newline');
   assert.ok(matchesKey('\x1b[13;5u', 'ctrl+enter'));
   assert.ok(!kb.matches('\r', 'tui.input.newLine'), 'plain Enter remains submit, not newline');
+});
+
+// Goal startup compacts to one line with the objective once, remaining time
+// and continuation count; /goal status stays detailed and goal round echoes
+// never repeat the objective.
+test('compactGoalStart and goalRoundDisplay keep goal startup compact and status detailed', async () => {
+  const { compactGoalStart, goalRoundDisplay } = await import('../../src/tui/interaction.ts');
+  const full = [
+    '已启动目标（限额：5 分钟 / 续行 3 次，共最多 4 轮模型请求；范围：note.txt）。',
+    '目标：写出 note.txt',
+    '状态：运行中（running）',
+    '轮次：续行 0/3（最多 4 轮模型请求）',
+    '时限：剩余 5 分 0 秒（分钟上限 5，未到期）',
+    '范围：note.txt',
+    '停止判据：允许文件全部产生实际变更 / GOAL_BLOCKED / GOAL_REVIEW / 连续 2 次无新证据 / 轮次或时限',
+    '已用：费用 $0.0000 · 委派 0 个',
+    '项目：/tmp/proj',
+  ].join('\n');
+  const compact = compactGoalStart(full);
+  assert.equal(compact.split('写出 note.txt').length - 1, 1, `objective must show once: ${compact}`);
+  assert.ok(compact.includes('5 分钟') && compact.includes('续行 0/3'), `compact time and continuations: ${compact}`);
+  assert.ok(!compact.includes('\n'), 'startup summary stays one line');
+  for (const detail of ['停止判据', '项目：', '已用：', '状态：', '轮次：']) {
+    assert.ok(!compact.includes(detail), `startup summary drops detailed field ${detail}: ${compact}`);
+  }
+  const status = '目标：写出 note.txt\n状态：运行中（running）\n停止判据：x\n项目：/tmp/proj';
+  assert.equal(compactGoalStart(status), status, '/goal status passes through detailed');
+  assert.equal(goalRoundDisplay('目标：写出 note.txt'), '', 'the first goal round has no echo line: the startup line already names the objective');
+  assert.equal(goalRoundDisplay('目标续行 1/3：写出 note.txt'), '目标续行 1/3');
+  assert.ok(!goalRoundDisplay('目标续行 1/3：写出 note.txt').includes('写出 note.txt'));
+  assert.equal(goalRoundDisplay('普通显示'), '普通显示');
+});
+
+// A purpose with a recap prefix shows only the current action in every
+// tool-stage display (collapsed, plain and expanded), while other text
+// with the same shape is never rewritten.
+test('displayPurpose strips only the explicit recap prefix from tool-stage purposes', async () => {
+  const { displayPurpose, stageTitleLine, toolGroupLine, expandedGroupText } = await import('../../src/tui/interaction.ts');
+  assert.equal(displayPurpose('已摸清 Goal 的费用字段，正在查找子代理费用该从哪累加。'), '查找子代理费用该从哪累加');
+  assert.equal(displayPurpose('已经确认前两份配置，正在核对第三份配置'), '核对第三份配置');
+  assert.equal(displayPurpose('核对三份配置文件的来源'), '核对三份配置文件的来源', 'a plain current action passes through');
+  assert.equal(displayPurpose('仓库近乎为空，正在核查分支与未提交内容。'), '仓库近乎为空，正在核查分支与未提交内容。', 'progress without a recap marker is never rewritten');
+  const calls = [{ name: 'bash', purpose: '已摸清 Goal 的费用字段，正在查找子代理费用该从哪累加。', result: { text: 'ok', isError: false } }];
+  assert.equal(stageTitleLine('bash', calls), '✓ 查找子代理费用该从哪累加');
+  assert.equal(toolGroupLine('bash', calls), '⏺ 查找子代理费用该从哪累加');
+  assert.ok(expandedGroupText('bash', calls).startsWith('⏺ 查找子代理费用该从哪累加\n'), 'expanded heading shows the same current action once');
+  assert.equal(calls[0]?.purpose, '已摸清 Goal 的费用字段，正在查找子代理费用该从哪累加。', 'the stored purpose is never rewritten');
+});
+
+// Tool progress view: an ordinary public progress sentence carrying a
+// purposeless tool's marker shows only its current action, exactly like
+// the user's recap-prefixed purpose example. The original text is
+// kept: switching the action-only mode off restores it verbatim, and
+// text that is not a recap passes through unchanged.
+test('InlineStatusText action-only mode shows only the current action and preserves the original', async () => {
+  const { InlineStatusText } = await import('../../src/tui/chat.ts');
+  const strip = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, '').trim();
+  for (const [original, action] of [
+    ['已收到目标，正在定位文件。', '定位文件'],
+    ['已摸清 Goal 的费用字段，正在查找子代理费用该从哪累加。', '查找子代理费用该从哪累加'],
+  ] as const) {
+    const view = new InlineStatusText(original, {});
+    view.setMarker('✓');
+    const before = view.render(80).map(strip).filter(Boolean).join(' ');
+    assert.ok(before.includes(original), `without action-only the full sentence renders: ${before}`);
+    view.setActionOnly(true);
+    const during = view.render(80).map(strip).filter(Boolean).join(' ');
+    assert.ok(during.includes(action) && during.includes('✓'), `action-only shows the current action with its marker: ${during}`);
+    assert.ok(!during.includes('已收到目标') && !during.includes('已摸清'), `the recap prefix is not shown in the tool progress view: ${during}`);
+    view.setText(original);
+    const afterSet = view.render(80).map(strip).filter(Boolean).join(' ');
+    assert.ok(afterSet.includes(action) && !afterSet.includes('已收到目标') && !afterSet.includes('已摸清'), `setText keeps action-only rendering: ${afterSet}`);
+    view.setActionOnly(false);
+    const restored = view.render(80).map(strip).filter(Boolean).join(' ');
+    assert.equal(restored, before, 'switching action-only off restores the original text verbatim');
+  }
+  const plain = new InlineStatusText('仓库近乎为空，正在核查分支与未提交内容。', {});
+  plain.setActionOnly(true);
+  plain.setMarker('✓');
+  const plainOut = plain.render(80).map(strip).filter(Boolean).join(' ');
+  assert.ok(plainOut.includes('仓库近乎为空，正在核查分支与未提交内容。'), `non-recap progress is never rewritten: ${plainOut}`);
+});
+
+// With no descriptive text at all (no purpose and no public
+// progress) the stage title is the real tool name plus one small
+// marker, for an ordinary live stage and a late backfill alike: a
+// bare marker alone is never a passing title. Expanded, the stage
+// title carries no marker at all, so the same call and its stage
+// cannot show two checks at once; the call header keeps the one.
+test('stageTitleLine names the tool for a description-less stage and drops its marker when expanded', async () => {
+  const { stageTitleLine, callHeaderText } = await import('../../src/tui/interaction.ts');
+  const done = [{ name: 'read', args: '{"path":"A.txt"}', result: { text: 'ok', isError: false } }];
+  const failed = [{ name: 'read', result: { text: 'boom', isError: true } }];
+  assert.equal(stageTitleLine('read', done), '✓ read');
+  assert.equal(stageTitleLine('read', failed), '✗ read failed');
+  assert.ok(!stageTitleLine('read', done).includes('处理中'));
+  assert.equal(stageTitleLine('read', done, { expanded: true }), 'read', 'an expanded stage is a bare heading');
+  assert.equal(stageTitleLine('read', failed, { expanded: true }), 'read', 'an expanded stage repeats no failed status');
+  const purpose = [{ name: 'read', purpose: '核对三份配置文件的来源', result: { text: 'ok', isError: false } }];
+  assert.equal(stageTitleLine('read', purpose, { expanded: true }), '核对三份配置文件的来源');
+  const header = callHeaderText(done[0]!, { expanded: true });
+  const checks = (stageTitleLine('read', done, { expanded: true }).match(/✓/g) ?? []).length + (header.match(/✓/g) ?? []).length;
+  assert.equal(checks, 1, `expanded stage and its call show exactly one check: ${header}`);
+});
+
+// Narrow screens: an inline status marker must never wrap onto a line
+// of its own as a bare check.
+test('InlineStatusText never renders a bare marker line at narrow widths', async () => {
+  const { InlineStatusText } = await import('../../src/tui/chat.ts');
+  const { visibleWidth } = await import('@earendil-works/pi-tui');
+  for (const width of [40, 24, 16, 10]) {
+    const view = new InlineStatusText('仓库近乎为空，正在核查分支与未提交内容，已确认无其他变更。', {});
+    view.setMarker('✓');
+    const lines = view.render(width);
+    assert.ok(lines.length > 0, `width ${width} renders text`);
+    for (const line of lines) {
+      assert.ok(visibleWidth(line) <= width, `width ${width}: line must not overflow and wrap the marker bare: ${JSON.stringify(line)}`);
+      assert.ok(line.trim() !== '✓' && line.trim() !== '✗ failed', `width ${width}: no bare marker line: ${JSON.stringify(line)}`);
+    }
+  }
 });

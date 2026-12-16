@@ -262,6 +262,13 @@ judge:
     return this.tmux(['display-message', '-p', '-t', this.pane, '#{pane_dead}:#{pane_dead_status}']).trim() === '1:0';
   }
 
+  /** Exit status once the pane died; undefined while the process is alive. */
+  exitStatus(): number | undefined {
+    const raw = this.tmux(['display-message', '-p', '-t', this.pane, '#{pane_dead}:#{pane_dead_status}']).trim();
+    const match = /^1:(\d+)$/.exec(raw);
+    return match ? Number(match[1]) : undefined;
+  }
+
   resize(cols: number, rows = 24): void {
     this.tmux(['resize-window', '-t', this.pane, '-x', String(cols), '-y', String(rows)]);
   }

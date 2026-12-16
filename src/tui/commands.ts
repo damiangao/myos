@@ -28,7 +28,11 @@ export interface SlashContext {
   /** `/skill:<name>`: returns a prompt built from the skill body, or undefined when unknown */
   skillAsCommand?: (name: string, args: string) => Promise<string | undefined>;
   /** Ask the model. `display` is what the transcript shows as the user line (e.g. /init); text is the model prompt. */
-  ask: (text: string, display?: string) => Promise<void>;
+  ask: (text: string, display?: string) => Promise<unknown>;
+  /** Explicit goal control: start/view/pause/resume/clear and host-driven continuation rounds. */
+  goal?: (args: string) => Promise<void>;
+  /** Background delegate control: list/status/cancel. */
+  delegate?: (args: string) => Promise<void>;
   exit: () => Promise<void>;
   state: () => void;
   help: () => void;
@@ -71,6 +75,9 @@ export const HELP = `命令：
   /copy            复制最后一条回答
   /export [目录]   把会话导出成 Markdown
   /note <一句话>   记下判断（「这不对」）——绑定到最近一次运行，原文不改
+  /goal [选项] <目标> [:: 文件1,文件2]  显式目标：时间/轮次限制、停止判据，宿主自动续行
+  /goal status|pause|resume [--minutes N]|clear  查看 / 暂停 / 继续 / 清除目标
+  /delegate [list|status <id>|cancel <id>|reply <id> <问题序号> <答复>|guide <id> <引导>]  查看、停止、答复或引导后台委派任务
   /init            让 agent 读仓库并写 AGENTS.md（不覆盖已有内容）
   /state           看 STATE.md 的机器段（最近运行）
   /exit            退出
@@ -106,6 +113,12 @@ export async function handleSlash(input: string, c: SlashContext): Promise<boole
     case 'compact': await c.compact(rest.join(' ').trim() || undefined); return true;
     case 'copy': await c.copy(); return true;
     case 'export': await c.export(rest[0]); return true;
+    case 'goal':
+      if (!c.goal) { c.help(); return true; }
+      await c.goal(rest.join(' ')); return true;
+    case 'delegate':
+      if (!c.delegate) { c.help(); return true; }
+      await c.delegate(rest.join(' ')); return true;
     case 'init': await c.ask(INIT_PROMPT, '/init'); return true;
     case 'state': c.state(); return true;
     case 'exit':

@@ -7,7 +7,7 @@ export type EventType =
   | 'run.started' | 'node.started' | 'node.succeeded' | 'node.failed'
   | 'node.skipped' | 'artifact.written' | 'observation.captured'
   | 'judgment.recorded' | 'score.recorded' | 'context.compacted' | 'tool.called' | 'tool.result'
-  | 'run.finished';
+  | 'task.progress' | 'task.notice' | 'run.finished';
 
 export interface Event {
   seq: number;

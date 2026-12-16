@@ -22,6 +22,19 @@ export interface ModelRef {
   thinking?: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 }
 
+/** Thinking levels pi-ai understands for request routing. */
+export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+export type ThinkingLevelName = typeof THINKING_LEVELS[number];
+
+/** Profile default for one structured delegate role: configured model name plus thinking level. */
+export interface RoleDefault {
+  /** A configured model name: weak / strong / local or a key in profile.models */
+  model: string;
+  thinking?: ThinkingLevelName;
+  /** Optional extra role instruction appended to the built-in role prompt */
+  prompt?: string;
+}
+
 export interface Profile {
   profile: number;
   id: string;
@@ -32,6 +45,8 @@ export interface Profile {
   models?: Record<string, ModelRef>;
   /** Optional: a costlier, more reliable judge for calibration only; never used for daily scoring */
   judge_calibrate?: ModelRef;
+  /** Optional role defaults for structured delegate items: role -> configured model + thinking level */
+  roles?: Record<string, RoleDefault>;
 }
 
 /** Model family: used only by the "judge must differ from the agent" check; heuristic, not authoritative */
@@ -70,6 +85,29 @@ export function validateProfile(p: Profile): ProfileProblem[] {
   if (p.tiers?.weak && p.tiers?.strong && familyOf(p.tiers.weak) === familyOf(p.tiers.strong)) {
     out.push({ code: 'tier-gap', message: 'weak 与 strong 同族，档位差可能不足以测出信号', severity: 'warn' });
   }
+  if (p.roles !== undefined) {
+    if (!p.roles || typeof p.roles !== 'object' || Array.isArray(p.roles)) {
+      out.push({ code: 'role', message: 'roles 必须是角色到默认模型的映射' });
+    } else {
+      for (const [role, def] of Object.entries(p.roles)) {
+        if (!role.trim() || !def || typeof def !== 'object' || Array.isArray(def)) {
+          out.push({ code: 'role', message: `角色 ${role} 的配置无效` });
+          continue;
+        }
+        if (typeof def.model !== 'string' || !def.model.trim()) {
+          out.push({ code: 'role', message: `角色 ${role} 缺少 model` });
+        } else if (!resolveConfiguredModel(p, def.model)) {
+          out.push({ code: 'role', message: `角色 ${role} 使用了未配置的模型：${def.model}` });
+        }
+        if (def.thinking !== undefined && !THINKING_LEVELS.includes(def.thinking)) {
+          out.push({ code: 'role', message: `角色 ${role} 的 thinking 无效：${String(def.thinking)}` });
+        }
+        if (def.prompt !== undefined && typeof def.prompt !== 'string') {
+          out.push({ code: 'role', message: `角色 ${role} 的 prompt 必须是字符串` });
+        }
+      }
+    }
+  }
   return out;
 }
 
@@ -102,6 +140,27 @@ export function resolveModelName(p: Profile, name: string): { ref: ModelRef; kin
     return { ref: { provider: n.slice(0, i), model: n.slice(i + 1) }, kind: 'direct' };
   }
   return undefined;
+}
+
+/**
+ * Resolve a model name strictly to a model configured by this profile.
+ * Tiers and named models keep their endpoint metadata; a direct provider/model
+ * name is accepted only when it exactly matches an already configured ref.
+ */
+export function resolveConfiguredModel(p: Profile, name: string): { ref: ModelRef; kind: 'tier' | 'named' | 'direct'; name: string } | undefined {
+  const n = name?.trim();
+  if (!n) return undefined;
+  const hit = resolveModelName(p, n);
+  if (!hit) return undefined;
+  if (hit.kind !== 'direct') return { ref: hit.ref, kind: hit.kind, name: n };
+  const refs = [
+    ...Object.values(p.tiers ?? {}),
+    p.judge,
+    p.judge_calibrate,
+    ...Object.values(p.models ?? {}),
+  ].filter(Boolean) as ModelRef[];
+  const match = refs.find((ref) => ref.provider === hit.ref.provider && ref.model === hit.ref.model);
+  return match ? { ref: match, kind: 'direct', name: n } : undefined;
 }
 
 export function listModelNames(p: Profile): { name: string; ref: ModelRef; kind: string }[] {

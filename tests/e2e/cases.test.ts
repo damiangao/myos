@@ -620,7 +620,14 @@ test('T07 /init: internal prompt never shown as user input', async () => {
     const pane = s.capture();
     assert.ok(pane.includes('/init'), 'the command itself is echoed');
     assert.ok(!pane.includes('请为当前仓库写一份 AGENTS.md'), 'internal prompt must not be shown');
-    assert.ok(countVisibleToolLines(viewportDiff(paneBefore, pane)) >= 1, 'the real write tool line must be visible');
+    // A bare success marker alone never counts as a tool line: expand
+    // the stage and count the real call header instead.
+    s.key('C-o');
+    await s.waitFor((p) => p.includes('⏺ write') && p.includes('# 新增项目说明'), 8000, 'real write tool expands');
+    const expanded = s.capture();
+    assert.ok(countVisibleToolLines(viewportDiff(paneBefore, expanded)) >= 1, 'the real write tool line must be visible when expanded');
+    s.key('C-o');
+    await s.waitFor((p) => p.includes('工具输出已收起'), 5000, 'write tool collapses again');
     assert.equal(readFileSync(agents, 'utf8'), written, 'the local write tool must really write AGENTS.md');
     assert.equal(up.requests.length, 2, 'one tool round + one final request');
     // Actual terminal state from this round's own run.finished event,
@@ -720,29 +727,30 @@ test('T08 progress: wait explained, real tool call visible promptly and once', a
     // time, which includes the scripted 8s first-byte delay. Latency is
     // measured when waitFor first sees the tool line, so it includes at most
     // one 100ms poll interval of sampling slack.
-    // A purposeless call shows only the neutral activity line: waiting
-    // for a tool name or file path here would pass for the old
-    // listing-style line and miss the real execution-stage experience.
-    await s.waitFor((p) => /^\s*(?:[◐◓◑◒] 处理中…|✓ 已完成)\s*$/m.test(p), 15000, 'tool activity visible');
+    // A purposeless call shows its real tool name with one small
+    // marker: a bare marker alone must never pass for tool activity,
+    // and no file path may appear on the folded line.
+    await s.waitFor((p) => /^\s*[◐◓◑◒✓…] read\s*$/m.test(p), 15000, 'tool activity visible');
     const toolSentAt = up.sentAt[0]!;
     assert.ok(toolSentAt, 'upstream must have sent the tool call');
     const latency = Date.now() - toolSentAt;
     assert.ok(latency <= 1000, `tool activity must be visible within 1000ms after the upstream sent it (took ${latency}ms)`);
     const liveTool = s.capture();
     assert.ok(!liveTool.includes('最终回答'), 'tool visible before the final answer (not backfilled at turn end)');
-    assert.ok(!/\bread\b/.test(liveTool) && !liveTool.includes('README.md'), `live folded line must name no tool or path, pane:\n${liveTool}`);
+    assert.ok(/\bread\b/.test(liveTool) && !liveTool.includes('README.md') && !liveTool.split('\n').some((l) => l.trim() === '✓'), `live folded line names the tool but no path and is never a bare check, pane:\n${liveTool}`);
     await s.waitFor((p) => p.includes('最终回答'), 15000, 'final answer after tool');
     assert.ok(Date.now() - up.sentAt[1]! <= 1000, 'answer visible within 1s of upstream text');
     assert.ok(JSON.stringify(up.requests[1]!.messages).includes('READ-DETAIL-729'));
     assert.ok(!s.capture().includes('READ-DETAIL-729'), 'detail starts folded');
     s.key('C-o');
-    await s.waitFor(p => p.includes('READ-DETAIL-729'), 3000, 'read result expands');
+    await s.waitFor(p => p.includes('READ-DETAIL-729') && p.includes('⏺ read'), 3000, 'read result expands');
+    const expandedPane = s.capture();
+    assert.equal(countVisibleToolLines(expandedPane), 1, 'tool activity must be shown exactly once when expanded (watch + rescan dedupe)');
     s.key('C-o');
     await s.waitFor(p => !p.includes('READ-DETAIL-729') && p.includes('工具输出已收起'), 3000, 'result collapses');
     await sleep(500);
     const pane = s.capture();
-    assert.match(pane, /^\s*✓ 已完成\s*$/m);
-    assert.equal(countVisibleToolLines(pane), 1, 'tool activity must be shown exactly once (watch + rescan dedupe)');
+    assert.equal(countVisibleToolLines(pane), 1, 'the collapsed tool-named stage counts exactly once');
     assert.equal(up.requests.length, 2, 'one tool round + one final request');
   });
 });
@@ -757,7 +765,7 @@ test('T08 progress: wait explained, real tool call visible promptly and once', a
 // it did not execute, not merely that the turn stayed hung.
 test('T09 timeout: visible failure, next turn works, no late file write', async () => {
   const fullTimeout = process.env.MYOS_E2E_DEFAULT_TIMEOUT === '1';
-  const expiry = fullTimeout ? 120000 : 3000;
+  const expiry = fullTimeout ? 600000 : 3000;
   const lateWrite = { name: 'write', arguments: JSON.stringify({ path: 'AGENTS.md', content: 'LATE-WRITE\n' }) };
   await withSession({
     scripts: [{ delayFirstByteMs: expiry + 3000, toolCall: lateWrite }, { text: '恢复后回答。' }],
