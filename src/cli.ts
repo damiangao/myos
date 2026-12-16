@@ -9,7 +9,9 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import type { DelegateRequest, DelegateRuntime } from './harness/delegate.ts';
-import type { ToolStateUpdate } from './harness/stream.ts';
+import type { TaskProgress, ToolStateUpdate } from './harness/stream.ts';
+import type { BackgroundJobInfo, BackgroundNotice } from './harness/background.ts';
+import type { GoalAfterRoundResult, GoalBackgroundWakeOutcome, GoalCommandOutcome, GoalNextRoundResult, GoalResumeOutcome, GoalRoundOutcome, GoalRoundTicket } from './harness/goal.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -62,7 +64,27 @@ async function configureCliProxy() {
   }
 }
 
-export const DEFAULT_TURN_TIMEOUT_MS = 120_000;
+export const DEFAULT_TURN_TIMEOUT_MS = 600_000;
+
+/** Node's setTimeout limit: above this it overflows to 1ms (an instant timeout). */
+export const MAX_TURN_TIMEOUT_MS = 2_147_483_647;
+
+/**
+ * Legal explicit per-turn timeout, or undefined when unset, blank,
+ * non-numeric, non-positive, below 1ms after flooring (e.g. 0.5) or
+ * above Node's timer limit. Such values are illegal, not explicit:
+ * they fall back instead of becoming an instant timeout. Explicitness
+ * matters for goals: a goal without a legal explicit value uses its
+ * remaining total time.
+ */
+export function explicitTurnTimeoutMs(env: NodeJS.ProcessEnv = process.env): number | undefined {
+  const raw = env.MYOS_TURN_TIMEOUT_MS;
+  if (raw == null || !raw.trim()) return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return undefined;
+  const floored = Math.floor(n);
+  return floored >= 1 && floored <= MAX_TURN_TIMEOUT_MS ? floored : undefined;
+}
 
 /**
  * Single source for the per-turn timeout: /settings shows exactly what
@@ -70,10 +92,20 @@ export const DEFAULT_TURN_TIMEOUT_MS = 120_000;
  * back to the default instead of becoming NaN/0 (an instant timeout).
  */
 export function turnTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
-  const raw = env.MYOS_TURN_TIMEOUT_MS;
-  if (raw == null || !raw.trim()) return DEFAULT_TURN_TIMEOUT_MS;
-  const n = Number(raw);
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : DEFAULT_TURN_TIMEOUT_MS;
+  return explicitTurnTimeoutMs(env) ?? DEFAULT_TURN_TIMEOUT_MS;
+}
+
+/**
+ * Goal round timeout: without a legal explicit MYOS_TURN_TIMEOUT_MS the
+ * round may use the goal's remaining total time (a 60-minute goal is not
+ * cut at the ordinary per-turn default), while a legal explicit value
+ * still caps the round. The result is always at least 1ms and finite, so
+ * timeout and abort stay effective instead of becoming unbounded.
+ */
+export function goalTurnTimeoutMs(env: NodeJS.ProcessEnv, remainingMs: number): number {
+  const remaining = Math.max(1, Math.floor(remainingMs) || 1);
+  const explicit = explicitTurnTimeoutMs(env);
+  return explicit !== undefined ? Math.min(explicit, remaining) : remaining;
 }
 
 /** Recovery gate error from openSession: unfinished work was not resumed. */
@@ -120,6 +152,20 @@ export async function confirmRecoveryPrompt(
   } finally {
     try { rl.close(); } catch { /* already closed */ }
   }
+}
+
+/**
+ * Bind interactive recovery confirmation to openSession's own fresh report.
+ * The prompt and the re-check therefore compare the exact same fingerprint:
+ * a goal or quota change while the user is answering invalidates the decision.
+ */
+export function attachInteractiveRecovery<T extends object>(
+  options: T & { confirmRecovery?: (report: any) => Promise<any> },
+  interactiveTTY: boolean,
+  confirm: (report: any) => Promise<{ action: 'continue' | 'abandon' | 'cancel' }> = confirmRecoveryPrompt,
+): T & { confirmRecovery?: (report: any) => Promise<any> } {
+  if (interactiveTTY) options.confirmRecovery = (report) => confirm(report);
+  return options;
 }
 
 /** Session start mode for interactive runs. */
@@ -449,10 +495,10 @@ export async function main(argv: string[]): Promise<number> {
   }
 
   if (!cmd) {
-    const [{ startChatTui }, { openSession, inspectUnfinished }, profileMod, { buildModels, explainUnavailable }, { OpenVikingMemory }, homeMod, { getSupportedThinkingLevels, clampThinkingLevel }, { modelLabel }] = await Promise.all([
+    const [{ startChatTui }, { openSession }, profileMod, { buildModels, explainUnavailable }, { OpenVikingMemory }, homeMod, { getSupportedThinkingLevels, clampThinkingLevel }, { modelLabel }, { resolveDelegateRoute }] = await Promise.all([
       import('./tui/chat.ts'), import('./harness/session.ts'), import('./harness/profile.ts'),
       import('./harness/models.ts'), import('./harness/memory.ts'), import('./harness/home.ts'),
-      import('@earendil-works/pi-ai'), import('./tui/interaction.ts'),
+      import('@earendil-works/pi-ai'), import('./tui/interaction.ts'), import('./harness/delegate.ts'),
     ]);
     const profile = profileMod.loadProfile(flag('--profile') ?? defaultProfilePath());
     // User-level tier overrides (~/.myos/tiers.yaml). Test isolation comes from
@@ -511,6 +557,7 @@ export async function main(argv: string[]): Promise<number> {
         const r = tierDefaults[want];
         return { provider: r.provider, modelId: r.model, thinking: (r.thinking ?? 'off') as never };
       },
+      resolveRoute: (req: DelegateRequest) => resolveDelegateRoute(req, { profile: chatProfile(), models }),
     });
     const sessionOptions: Parameters<typeof openSession>[0] = {
       home: projHome, cwd, models,
@@ -529,22 +576,19 @@ export async function main(argv: string[]): Promise<number> {
     };
     // Recovery is checked before any writable open: unfinished work needs an
     // explicit continue/abandon on an interactive terminal, and blocks
-    // otherwise. Pipes and one-shot runs keep zero-request behavior.
+    // otherwise. Pipes and one-shot runs keep zero-request behavior. The
+    // prompt runs inside openSession's own report so the confirmation is bound
+    // to the exact fingerprint the user saw; a goal/quota change while the
+    // prompt is open is caught by openSession's re-check.
     const interactiveTTY = Boolean(process.stdin.isTTY) && Boolean(process.stdout.isTTY);
-    let recoveryDecision: { action: 'continue' | 'abandon' | 'cancel' } | undefined;
-    if (interactiveTTY) {
-      const pre = await inspectUnfinished(sessionOptions);
-      if (!pre.checkError && !pre.unknownConversationIds.length && (pre.tasks.length || pre.submissions.length)) {
-        recoveryDecision = await confirmRecoveryPrompt(pre);
-      }
-    }
+    attachInteractiveRecovery(sessionOptions, interactiveTTY);
     // When the startup prompt chose to load, reopening must carry approve (the original flag is only a flag)
     let approved = rest.includes('--approve');
     // Reopen inside the TUI must never prompt: it blocks instead of asking mid-screen.
     const approvedOptions = { ...sessionOptions, confirmRecovery: undefined, get approve() { return approved; } };
     let session: Awaited<ReturnType<typeof openSession>>;
     try {
-      session = await openSession({ ...sessionOptions, ...(recoveryDecision ? { recoveryDecision: { action: recoveryDecision.action } } : {}) });
+      session = await openSession(sessionOptions);
     } catch (e) {
       if (isRecoveryBlocked(e)) { await printRecoveryBlocked(e); return 3; }
       throw e;
@@ -631,6 +675,15 @@ export async function main(argv: string[]): Promise<number> {
       tierList,
       thinkingLevelsFor,
       saveTier,
+      goal: (args: string): Promise<GoalCommandOutcome> => session.goalCommand(args),
+      goalNextRound: (): Promise<GoalNextRoundResult> => session.goalNextRound(),
+      goalAfterRound: (ticket: GoalRoundTicket, outcome: GoalRoundOutcome): Promise<GoalAfterRoundResult> => session.goalAfterRound(ticket, outcome),
+      goalAbortRound: (ticket: GoalRoundTicket | undefined, reason: string): Promise<GoalAfterRoundResult> => session.goalAbortRound(ticket, reason),
+      goalResumePending: (): Promise<GoalResumeOutcome> => session.goalResumePending(),
+      goalBackgroundWake: (): Promise<GoalBackgroundWakeOutcome> => session.goalBackgroundWake(),
+      background: (args: string): Promise<string> => session.backgroundCommand(args),
+      backgroundNotices: (): Promise<BackgroundNotice[]> => session.backgroundNotices(),
+      backgroundDelegates: (): Promise<BackgroundJobInfo[]> => session.backgroundDelegates(),
       newSession: async () => {
         // Generate only: bumpSession would mark this id current before the
         // switch succeeds, stranding `current` on a session that never opened.
@@ -669,7 +722,7 @@ export async function main(argv: string[]): Promise<number> {
           `  思考档位       ${thinkingLevel}`,
           `  上下文上限     ${active?.contextWindow ?? '模型默认'}`,
           `  压缩           durable 默认（自动）`,
-          `  单轮超时       ${turnTimeoutMs()} ms`,
+          `  单轮超时       ${turnTimeoutMs()} ms（Goal 无显式 MYOS_TURN_TIMEOUT_MS 时按剩余总时长）`,
           `  项目信任       ${trust.granted ? '已授权' : trust.hasProtected ? '未授权（受限）' : '无受保护资源'}`,
           `  模板           ${templates.length} 个${templates.length ? `：${templates.map((x) => x.name).join(', ')}` : ''}`,
           '  改哪里：profiles/default.yaml · ~/.myos/prompts/*.md · 环境变量 MYOS_*',
@@ -839,7 +892,23 @@ export async function main(argv: string[]): Promise<number> {
       onTool?: (name: string, args?: string, callId?: string, purpose?: string, progress?: string, progressAppends?: boolean, state?: ToolStateUpdate) => void,
       onToolResult?: (name: string, text: string, isError: boolean, callId?: string) => void,
       display?: string,
+      askOpts?: { runId?: string; goalRound?: boolean },
+      onTask?: (task: TaskProgress) => void,
     ) => {
+      // New user input takes precedence over a running goal: look here before
+      // any user turn, while host-driven goal rounds (goalRound) keep it running.
+      if (!askOpts?.goalRound) await session.goalOnUserInput();
+      // Ordinary turns use the per-turn default (10 minutes, or a legal
+      // explicit MYOS_TURN_TIMEOUT_MS). Goal rounds without a legal
+      // explicit value use the goal's remaining total time, so a
+      // 60-minute goal is not cut at the ordinary default; a legal
+      // explicit value still caps the round, and the goal deadline
+      // always bounds it. Remaining time is inherited across resumes.
+      let timeoutMs = turnTimeoutMs();
+      if (askOpts?.goalRound) {
+        const goalState = await session.goalStatus();
+        if (goalState.state === 'running') timeoutMs = goalTurnTimeoutMs(process.env, goalState.remainingMs);
+      }
       // `@path` mentions: file content rides along with the prompt (pi semantics) and is recorded in events
       const { expandMentions } = await import('./harness/mentions.ts');
       // Same Photon processor as the read tool, scaled to the current model's limits
@@ -867,10 +936,13 @@ export async function main(argv: string[]): Promise<number> {
         images,
         signal,
         displayText: display,
-        // Turn timeout: same validated value /settings shows.
-        timeoutMs: turnTimeoutMs(),
+        ...(askOpts?.runId ? { runId: askOpts.runId } : {}),
+        ...(askOpts?.goalRound && askOpts.runId ? { goalRoundId: askOpts.runId } : {}),
+        // Turn timeout: same validated value /settings shows, capped by the goal deadline.
+        timeoutMs,
         onProgress: (p) => {
           if (p.kind === 'text') onProgress(p.text);
+          else if (p.kind === 'task') onTask?.(p);
           else if (p.kind === 'tool' || p.kind === 'toolArgs') onTool?.(p.name, (p as any).args, p.callId, (p as any).purpose, (p as any).progress, (p as any).progressAppends);
           else if (p.kind === 'toolState') onTool?.(p.name, undefined, p.callId, undefined, undefined, undefined, { status: p.status, ...(p.output !== undefined ? { output: p.output } : {}), ...(p.droppedLines !== undefined ? { droppedLines: p.droppedLines } : {}), ...(p.droppedBytes !== undefined ? { droppedBytes: p.droppedBytes } : {}) });
           else if (p.kind === 'toolResult') onToolResult?.(p.name, p.text, p.isError, p.callId);
@@ -888,8 +960,11 @@ export async function main(argv: string[]): Promise<number> {
         });
         error = error.replace('/model strong', alt ? '/model ' + alt : '/model');
       }
-      if (r.status === 'aborted') return { ok: false, text: r.answer, note: `${r.run_id} 已中断` };
-      return { ok: r.status === 'ok', text: r.answer, note: `${r.run_id} ${r.status}${error ? `：${error}` : ''}` };
+      const out = {
+        ok: r.status === 'ok', text: r.answer, status: r.status, runId: r.run_id, events: r.events, usage: r.usage,
+        note: r.status === 'aborted' ? `${r.run_id} 已中断` : `${r.run_id} ${r.status}${error ? `：${error}` : ''}`,
+      };
+      return out;
     };
     const initialized = (await import('node:fs')).existsSync((await import('node:path')).join(cwd, 'AGENTS.md'));
     const trustMod = await import('./harness/trust.ts');

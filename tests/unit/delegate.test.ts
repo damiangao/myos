@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createModels, fauxProvider, fauxAssistantMessage, fauxText, fauxToolCall } from '@earendil-works/pi-ai';
 import { openSession, type HarnessSession } from '../../src/harness/session.ts';
-import { delegateAbortForParent, runDelegate } from '../../src/harness/delegate.ts';
+import { delegateAbortForParent, PARENT_TIMEOUT_REASON, planDelegateRequests, runBoundDelegateSlot, runDelegate } from '../../src/harness/delegate.ts';
 import { listSessions, readDelegates } from '../../src/harness/home.ts';
 
 test('parent-child attribution is persisted before submit, and a recording failure prevents submit', async () => {
@@ -73,6 +73,78 @@ test('cancellation during conversation creation prevents submission', async () =
   assert.equal(child.status, 'failed');
   assert.equal(submissions, 0);
   assert.equal(aborts, 1);
+});
+
+test('runDelegate reports a parent timeout reason as timeout instead of cancellation', async () => {
+  const controller = new AbortController();
+  const models = createModels();
+  const harness = {
+    async createConversation() {
+      return {
+        id: 101,
+        async submit() {
+          controller.abort(PARENT_TIMEOUT_REASON);
+          throw new Error('stopped');
+        },
+        async abort() {},
+      };
+    },
+    async snapshot() { return undefined; },
+  };
+  const child = await runDelegate({ task: 'inspect' }, {
+    models, cwd: tmpdir(), resolveTier: () => ({ provider: 'faux', modelId: 'fixture' }),
+  }, { harness, signal: controller.signal });
+  assert.equal(child.status, 'failed');
+  assert.equal(child.terminal, 'timeout');
+  assert.match(child.error ?? '', /父轮次已超时/);
+});
+
+test('parent timeout during attribution recording prevents submit on both delegate paths', async () => {
+  const models = createModels();
+  const rt = { models, cwd: tmpdir(), resolveTier: () => ({ provider: 'faux', modelId: 'fixture' }) };
+  // Direct path (runDelegate): the abort lands while recordDelegate is in flight.
+  const directController = new AbortController();
+  let directSubmissions = 0;
+  const directHarness = {
+    async createConversation() {
+      return {
+        id: 201,
+        async submit() { directSubmissions++; throw new Error('unexpected submission'); },
+        async abort() {},
+      };
+    },
+    async snapshot() { return undefined; },
+  };
+  const direct = await runDelegate({ task: 'inspect' }, rt as any, {
+    harness: directHarness, signal: directController.signal,
+    parent: { sessionId: 'parent-1', conversationId: 7 },
+    recordDelegate: async () => { directController.abort(PARENT_TIMEOUT_REASON); },
+  });
+  assert.equal(directSubmissions, 0, 'direct path must re-check the signal before submit after attribution');
+  assert.equal(direct.terminal, 'timeout');
+  assert.match(direct.error ?? '', /父轮次已超时/);
+  // Durable bound path (runBoundDelegateSlot): same window, same refusal.
+  const boundController = new AbortController();
+  let boundSubmissions = 0;
+  const boundConv = {
+    async abort() {},
+    async submit() { boundSubmissions++; throw new Error('unexpected submission'); },
+  };
+  const boundHarness = {
+    async conversation() { return boundConv; },
+    async commit(fn: any) { return fn({ submissionByRequest: () => null }); },
+    async snapshot() { return undefined; },
+  };
+  const planned = planDelegateRequests([{ task: 'inspect' }], rt as any);
+  const plan: any = { ...planned.plans[0], slotKey: 'delegate:parent:bound:0:test' };
+  const bound = await runBoundDelegateSlot({
+    harness: boundHarness, rt: rt as any, plan, slotKey: plan.slotKey, childConversationId: 202,
+    parent: { sessionId: 'parent-1', conversationId: 7 }, signal: boundController.signal, context: {} as any,
+    recordDelegate: async () => { boundController.abort(PARENT_TIMEOUT_REASON); },
+  });
+  assert.equal(boundSubmissions, 0, 'bound path must re-check the signal before submit after attribution');
+  assert.equal(bound.terminal, 'timeout');
+  assert.match(bound.error ?? '', /父轮次已超时/);
 });
 
 async function setup(script: any[]) {
@@ -336,6 +408,36 @@ test('a cancelled parent turn stops its child instead of waiting for it', async 
     assert.notEqual(settled, 'still waiting');
     assert.equal(settled, 'aborted');
     assert.equal(childSignal?.aborted, true);
+  } finally {
+    await s.close();
+  }
+});
+
+test('a parent timeout tells its child timeout instead of cancellation', async () => {
+  const { s, faux } = await setup([callDelegate({ task: 'slow child' })]);
+  let childSignal: AbortSignal | undefined;
+  let entered!: () => void;
+  const start = new Promise<void>((r) => { entered = r; });
+  const childThatStopsWhenAborted = async (_ctx: any, opts: any) => {
+    childSignal = opts?.signal;
+    entered();
+    if (childSignal?.aborted) return fauxAssistantMessage([fauxText('')], { stopReason: 'aborted' });
+    await new Promise<void>((resolve) => childSignal?.addEventListener('abort', () => resolve(), { once: true }));
+    return fauxAssistantMessage([fauxText('')], { stopReason: 'aborted' });
+  };
+  faux.setResponses([callDelegate({ task: 'slow child' }), childThatStopsWhenAborted]);
+  const pending = s.ask('go', { timeoutMs: 500 });
+  try {
+    await Promise.race([start, new Promise<void>((r) => setTimeout(r, 2000))]);
+    const result = await pending;
+    assert.equal(result.status, 'timeout');
+    assert.equal(childSignal?.aborted, true, 'the child was stopped by the parent timeout');
+    const terminal = result.events
+      .filter((e) => e.type === 'task.progress')
+      .map((e) => e.payload as any)
+      .find((p) => p.terminal !== undefined);
+    assert.equal(terminal?.phase, 'timeout', `expected timeout progress, got ${JSON.stringify(terminal)}`);
+    assert.equal(terminal?.terminal, 'timeout', 'parent timeout must not be reported as aborted');
   } finally {
     await s.close();
   }

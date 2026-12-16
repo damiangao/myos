@@ -1,7 +1,7 @@
 // Unit assertion: new compaction tasks are detected in pi.live (deduped, only new ones)
 import { test } from 'node:test';
 import assert from 'node:assert';
-import { hasInvalidPurposeLine, liveEntryToolEvents, newCompactions, newTools, purposeOf, streamDisplayText, stripPurposeLines, watchProgress } from '../../src/harness/stream.ts';
+import { delegateCallTaskMeta, hasInvalidPurposeLine, liveEntryToolEvents, newCompactions, newTools, purposeOf, streamDisplayText, stripPurposeLines, watchProgress } from '../../src/harness/stream.ts';
 
 test('识别新增压缩任务', () => {
   const seen = new Set<string>();
@@ -409,6 +409,47 @@ test('watch: new entries surface live calls/results, dedupe tools, and never lea
   assert.equal(results[0].callId, 'c1');
   assert.equal(results[0].text, '', 'empty/image result still settles the call');
   assert.deepEqual(results[0].blocks, ['image']);
+});
+
+test('delegate meta: long multi-task args are truncated for display but keep the full task count and ids', () => {
+  const tasks = ['a', 'b', 'c'].map((id) => ({ id, task: `long task ${id} ${'x'.repeat(200)}`, role: 'scout' }));
+  const args = { tasks };
+  assert.ok(JSON.stringify(args).length > 500, 'fixture must exceed the UI truncation limit');
+  const entries = [{ id: 1, model: [{ role: 'assistant', content: [{ type: 'toolCall', id: 'd1', name: 'delegate', arguments: args }] }] }];
+  const live = liveEntryToolEvents(entries).filter((e) => e.kind === 'call');
+  assert.equal(live.length, 1);
+  const call = live[0]!;
+  assert.equal(call.kind, 'call');
+  if (call.kind !== 'call') return;
+  assert.equal(call.args.length, 500, 'UI args stay truncated');
+  assert.equal(call.taskCount, 3, 'task total is recorded independently of the truncated args');
+  assert.deepEqual(call.taskIds, ['a', 'b', 'c']);
+  const fromLive = newTools({ tools: [{ callId: 'd1', name: 'delegate', args }] }, new Set());
+  assert.equal(fromLive[0]!.taskCount, 3);
+  assert.deepEqual(fromLive[0]!.taskIds, ['a', 'b', 'c']);
+  assert.ok(String(fromLive[0]!.args).length <= 500);
+});
+
+test('delegate meta: blank strings are skipped and colliding slot ids stay verbatim on every live path', () => {
+  const tasks: unknown[] = ['', '   ', `first string ${'x'.repeat(260)}`, { id: 'slot-1', task: `second task ${'y'.repeat(260)}`, role: 'scout' }];
+  const args = { tasks };
+  assert.ok(JSON.stringify(args).length > 500, 'fixture must stay a long-args case');
+  const entries = [{ id: 1, model: [{ role: 'assistant', content: [{ type: 'toolCall', id: 'd1', name: 'delegate', arguments: args }] }] }];
+  const live = liveEntryToolEvents(entries).filter((e) => e.kind === 'call');
+  assert.equal(live.length, 1);
+  const call = live[0]!;
+  assert.equal(call.kind, 'call');
+  if (call.kind !== 'call') return;
+  assert.equal(call.args.length, 500);
+  assert.equal(call.taskCount, 2, 'blank raw items consume no count on the entry path');
+  assert.deepEqual(call.taskIds, ['slot-1', 'slot-1'], 'the colliding custom id is recorded verbatim for audit');
+  const fromLive = newTools({ tools: [{ callId: 'd1', name: 'delegate', args: JSON.stringify(args) }] }, new Set());
+  assert.equal(fromLive[0]!.taskCount, 2, 'blank strings consume no count on the live-tools path');
+  assert.deepEqual(fromLive[0]!.taskIds, ['slot-1', 'slot-1']);
+  const meta = delegateCallTaskMeta({ tasks: ['', 'first', 'second'] })!;
+  assert.equal(meta.taskCount, 2);
+  assert.deepEqual(meta.taskIds, ['slot-1', 'slot-2']);
+  assert.equal(meta.taskFingerprints.length, 2, 'fingerprints align with ids');
 });
 
 test('toolSourceKey is stable per committed block and absent without an entry id', async () => {

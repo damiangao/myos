@@ -73,7 +73,34 @@ test('turnTimeoutMs：合法值透传，非法值回退默认（/settings 与 as
   assert.equal(turnTimeoutMs({ MYOS_TURN_TIMEOUT_MS: '0' }), DEFAULT_TURN_TIMEOUT_MS);
   assert.equal(turnTimeoutMs({ MYOS_TURN_TIMEOUT_MS: '-5' }), DEFAULT_TURN_TIMEOUT_MS);
   assert.equal(turnTimeoutMs({ MYOS_TURN_TIMEOUT_MS: '  ' }), DEFAULT_TURN_TIMEOUT_MS);
-  assert.equal(DEFAULT_TURN_TIMEOUT_MS, 120_000);
+  assert.equal(DEFAULT_TURN_TIMEOUT_MS, 600_000, 'ordinary CLI and session default is 10 minutes');
+});
+
+test('explicitTurnTimeoutMs rejects sub-millisecond and over Node timer limit values as illegal', async () => {
+  const { explicitTurnTimeoutMs, turnTimeoutMs, DEFAULT_TURN_TIMEOUT_MS, MAX_TURN_TIMEOUT_MS } = await import('../../src/cli.ts');
+  assert.equal(MAX_TURN_TIMEOUT_MS, 2_147_483_647, 'Node setTimeout limit is 2^31-1 ms');
+  assert.equal(explicitTurnTimeoutMs({ MYOS_TURN_TIMEOUT_MS: '0.5' }), undefined, '0.5 floors to 0 and must not become an instant timeout');
+  assert.equal(explicitTurnTimeoutMs({ MYOS_TURN_TIMEOUT_MS: '0.9' }), undefined);
+  assert.equal(explicitTurnTimeoutMs({ MYOS_TURN_TIMEOUT_MS: '1.9' }), 1, 'a value flooring to at least 1ms stays legal');
+  assert.equal(explicitTurnTimeoutMs({ MYOS_TURN_TIMEOUT_MS: '2147483647' }), 2_147_483_647);
+  assert.equal(explicitTurnTimeoutMs({ MYOS_TURN_TIMEOUT_MS: '2147483648' }), undefined, 'above the Node timer limit it would overflow to 1ms');
+  assert.equal(explicitTurnTimeoutMs({ MYOS_TURN_TIMEOUT_MS: '999999999999' }), undefined);
+  assert.equal(turnTimeoutMs({ MYOS_TURN_TIMEOUT_MS: '0.5' }), DEFAULT_TURN_TIMEOUT_MS, 'illegal values fall back to the default');
+  assert.equal(turnTimeoutMs({ MYOS_TURN_TIMEOUT_MS: '2147483648' }), DEFAULT_TURN_TIMEOUT_MS);
+});
+
+test('goalTurnTimeoutMs：Goal 无合法显式值时按剩余总时长，合法显式上限仍遵守', async () => {
+  const { goalTurnTimeoutMs, explicitTurnTimeoutMs } = await import('../../src/cli.ts');
+  assert.equal(explicitTurnTimeoutMs({}), undefined);
+  assert.equal(explicitTurnTimeoutMs({ MYOS_TURN_TIMEOUT_MS: 'abc' }), undefined);
+  assert.equal(explicitTurnTimeoutMs({ MYOS_TURN_TIMEOUT_MS: '8000' }), 8000);
+  assert.equal(goalTurnTimeoutMs({ MYOS_TURN_TIMEOUT_MS: '0.5' }, 45 * 60 * 1000), 45 * 60 * 1000, 'a sub-millisecond explicit value is not a cap');
+  assert.equal(goalTurnTimeoutMs({ MYOS_TURN_TIMEOUT_MS: '2147483648' }, 45 * 60 * 1000), 45 * 60 * 1000, 'an over-limit explicit value is not a cap');
+  assert.equal(goalTurnTimeoutMs({}, 60 * 60 * 1000), 60 * 60 * 1000, 'a 60-minute goal is not cut at the ordinary default');
+  assert.equal(goalTurnTimeoutMs({ MYOS_TURN_TIMEOUT_MS: 'abc' }, 45 * 60 * 1000), 45 * 60 * 1000, 'an illegal explicit value is not an explicit cap');
+  assert.equal(goalTurnTimeoutMs({ MYOS_TURN_TIMEOUT_MS: '8000' }, 60 * 60 * 1000), 8000, 'a legal explicit cap still applies');
+  assert.equal(goalTurnTimeoutMs({ MYOS_TURN_TIMEOUT_MS: '99999999' }, 30 * 60 * 1000), 30 * 60 * 1000, 'the goal deadline still bounds an explicit cap');
+  assert.equal(goalTurnTimeoutMs({}, 0), 1, 'the timeout stays finite and effective at the deadline');
 });
 
 test('启动先应用用户覆盖，未知中转模型不凭空提供思考档位', (t) => {
@@ -166,7 +193,8 @@ test('/settings 显示实际生效模型与档位（切档后重开也一样）�
   assert.match(out, /模型\s+nexus-codex\/gpt-6\.3-astra/);
   assert.match(out, /思考档位\s+medium/);
   // invalid timeout env shows the validated default, exactly once per /settings
-  assert.equal((out.match(/单轮超时\s+120000 ms/g) ?? []).length, 2, out);
+  assert.equal((out.match(/单轮超时\s+600000 ms/g) ?? []).length, 2, out);
+  assert.ok(out.includes('Goal 无显式 MYOS_TURN_TIMEOUT_MS 时按剩余总时长'), 'settings states the goal timeout rule');
   assert.ok(!out.includes('not-a-number'));
   // context window comes from the active model (272000), not the weak tier (1048576)
   assert.match(out, /上下文上限\s+272000/);

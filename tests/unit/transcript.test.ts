@@ -177,6 +177,46 @@ test('toolEventsFrom source keys match the live entry watch and stay distinct pe
   assert.ok(rescan.every((e) => e.kind === 'call' && e.callId === undefined), 'these calls carry no call id');
 });
 
+// The transcript rescan (and crash backfill, which shares it) must record
+// the delegate batch identity from the full arguments: the UI args are
+// truncated to 500 chars, so a >500-char batch would otherwise count as 1.
+test('toolEventsFrom rescan: long delegate args keep task count and ids beside truncated args', async () => {
+  const { toolEventsFrom } = await import('../../src/harness/transcript.ts');
+  const tasks = ['a', 'b', 'c'].map((id) => ({ id, task: `long task ${id} ${'x'.repeat(200)}`, role: 'scout' }));
+  const entries = [
+    { id: 'e1', model: [{ role: 'assistant', content: [{ type: 'toolCall', id: 'd1', name: 'delegate', arguments: { tasks } }] }] },
+    { id: 'e2', model: [{ role: 'toolResult', toolCallId: 'd1', toolName: 'delegate', isError: false, content: [{ type: 'text', text: 'ok' }] }] },
+  ];
+  const calls = toolEventsFrom(entries).filter((e) => e.kind === 'call');
+  assert.equal(calls.length, 1);
+  const call = calls[0]!;
+  assert.equal(call.kind, 'call');
+  if (call.kind !== 'call') return;
+  assert.equal(call.args.length, 500, 'UI args stay truncated on the rescan path too');
+  assert.equal(call.taskCount, 3);
+  assert.deepEqual(call.taskIds, ['a', 'b', 'c']);
+});
+
+// The rescan shares the one parser with execution and the live watch, so
+// blank skipping and slot collisions survive a >500-char rescan too.
+test('toolEventsFrom rescan: long blank and colliding delegate args match execution count and ids', async () => {
+  const { toolEventsFrom } = await import('../../src/harness/transcript.ts');
+  const tasks: unknown[] = ['', '   ', `first string ${'x'.repeat(260)}`, { id: 'slot-1', task: `second task ${'y'.repeat(260)}`, role: 'scout' }];
+  assert.ok(JSON.stringify({ tasks }).length > 500, 'fixture must exceed the UI truncation limit');
+  const entries = [
+    { id: 'e1', model: [{ role: 'assistant', content: [{ type: 'toolCall', id: 'd1', name: 'delegate', arguments: { tasks } }] }] },
+    { id: 'e2', model: [{ role: 'toolResult', toolCallId: 'd1', toolName: 'delegate', isError: false, content: [{ type: 'text', text: 'ok' }] }] },
+  ];
+  const calls = toolEventsFrom(entries).filter((e) => e.kind === 'call');
+  assert.equal(calls.length, 1);
+  const call = calls[0]!;
+  assert.equal(call.kind, 'call');
+  if (call.kind !== 'call') return;
+  assert.equal(call.args.length, 500, 'UI args stay truncated on the rescan path too');
+  assert.equal(call.taskCount, 2, 'blank raw items consume no count on the rescan path');
+  assert.deepEqual(call.taskIds, ['slot-1', 'slot-1'], 'the colliding custom id is recorded verbatim for audit');
+});
+
 // Byte size, not character count, decides inline vs blob (1000 Chinese characters = 3000 bytes).
 test('tool result byte threshold counts UTF-8 bytes', async () => {
   const { toolResultBytes } = await import('../../src/harness/transcript.ts');

@@ -52,7 +52,7 @@ test('fullscreen purpose stages: same-purpose tools merge, purpose change splits
     // but the changed sentence starts a separate stage; it fails so
     // the failure stays visible on the collapsed line.
     { delayFirstByteMs: 200, text: `【目的】${P2}`, toolCall: { name: 'bash', arguments: JSON.stringify({ command: 'exit 1' }) } },
-    // No purpose sentence: never guess one; only a neutral line.
+    // No purpose sentence: never guess one; the stage names the tool.
     { delayFirstByteMs: 200, toolCall: { name: 'read', arguments: JSON.stringify({ path: 'B.txt' }) } },
     // The final answer is delayed so the tool stages can be captured
     // live, before it exists. It also carries a purpose line and split
@@ -80,7 +80,7 @@ test('fullscreen purpose stages: same-purpose tools merge, purpose change splits
     // final answer is still delayed (its first byte is 2.5s after the
     // last tool round). This is the user-visible progress check: a
     // purpose that only shows up in the post-turn rescan fails here.
-    const neutralStage = (p: string) => p.split('\n').some((l) => /^\s*(?:[◐◓◑◒] 处理中…|⏺ 等待结果|✓ 已完成)\s*$/.test(l));
+    const neutralStage = (p: string) => p.split('\n').some((l) => /^\s*[◐◓◑◒✓…] read\s*$/.test(l));
     await s.waitFor((p) => p.includes(P1) && p.includes(P2) && neutralStage(p), 20000, 'all tool stages visible live, before the final answer');
     const live = s.capture();
     assert.ok(!live.includes('FINAL-START-729') && !live.includes('FINAL-END-729'), `live capture must predate the final answer, pane:\n${live}`);
@@ -111,9 +111,9 @@ test('fullscreen purpose stages: same-purpose tools merge, purpose change splits
     // Collapsed: one grey-italic purpose sentence per stage. The two
     // same-purpose rounds (read + bash) merge into one line naming
     // neither tool; the same tool under a new purpose splits into its
-    // own line; the purposeless read falls back to a neutral activity
-    // line. No statistics and no raw file line are flushed, and the
-    // complete final answer sits immediately after the tool block.
+    // own line; the purposeless read names its real tool with one
+    // small marker. No statistics and no raw file line are flushed,
+    // and the complete final answer sits immediately after the tool block.
     const collapsed = s.capture();
     const p1Lines = collapsed.split('\n').filter((l) => l.includes(P1));
     assert.equal(p1Lines.length, 1, `same-purpose tools must merge into one purpose line, pane:\n${collapsed}`);
@@ -121,8 +121,9 @@ test('fullscreen purpose stages: same-purpose tools merge, purpose change splits
     const p2Lines = collapsed.split('\n').filter((l) => l.includes(P2));
     assert.equal(p2Lines.length, 1, `purpose change must start a new stage even for the same tool, pane:\n${collapsed}`);
     assert.match(p2Lines[0]!, /failed/, `the failure stays visible on the collapsed purpose line: ${p2Lines[0]}`);
-    const fallback = collapsed.split('\n').find((l) => l.trim() === '✓ 已完成');
-    assert.ok(fallback, `purposeless read must keep a neutral activity line, pane:\n${collapsed}`);
+    const fallback = collapsed.split('\n').find((l) => l.includes('✓') && /\bread\b/.test(l) && !l.includes('⏺'));
+    assert.ok(fallback, `purposeless read must keep a clickable tool-named stage line, pane:\n${collapsed}`);
+    assert.ok(!collapsed.split('\n').some((l) => l.trim() === '✓'), `no bare check line may pass for the purposeless stage, pane:\n${collapsed}`);
     assert.ok(!fallback.includes(P1) && !fallback.includes(P2), `no purpose may be guessed for the purposeless round: ${fallback}`);
     assert.ok(!collapsed.includes('A.txt') && !collapsed.includes('B.txt'), 'collapsed groups must name no path');
     assert.ok(!collapsed.includes('【目的】') && !collapsed.includes('假装是目的'), 'a purpose line inside the final answer must never render');
@@ -300,7 +301,7 @@ test('fullscreen stage titles toggle by click, stay spaced from the answer, and 
     await s.waitFor(READY, 20000, 'MYOS ready screen');
 
     s.submit('请读两份文件');
-    await s.waitFor((p) => p.includes(P3) && p.includes('执行中'), 20000, 'third stage executing live');
+    await s.waitFor((p) => p.includes(P3) && /[◐◓◑◒]/.test(p.split('\n').find((l) => l.includes(P3)) ?? ''), 20000, 'third stage executing live');
     const live = s.capture();
     const liveLines = live.split('\n');
     const p1Live = liveLines.find((l) => l.includes(P1));
@@ -308,12 +309,13 @@ test('fullscreen stage titles toggle by click, stay spaced from the answer, and 
     const p3Live = liveLines.find((l) => l.includes(P3));
     assert.ok(p1Live && p2Live && p3Live, `all three stages visible live, pane:\n${live}`);
     assert.match(p1Live, /✓/, `first stage result must settle live before the third starts: ${p1Live}`);
-    assert.match(p1Live, /已完成/);
+    assert.ok(!p1Live.includes('已完成'), `completed stage uses a compact marker, not a verbose word: ${p1Live}`);
     assert.match(p2Live, /failed/, `the failing stage must be marked failed live: ${p2Live}`);
     assert.ok(!p1Live.includes('执行中') && !p2Live.includes('执行中'), `old stages must not spin alongside the current one, pane:\n${live}`);
     assert.match(p3Live, /[◐◓◑◒]/, `the executing stage carries an animated marker: ${p3Live}`);
-    assert.match(p3Live, /执行中/, `the executing stage is labelled: ${p3Live}`);
-    assert.equal(liveLines.filter((l) => l.includes('执行中')).length, 1, `exactly one stage executes at a time, pane:\n${live}`);
+    assert.ok(!p3Live.includes('执行中'), `the executing stage uses only its compact marker: ${p3Live}`);
+    const stageSpinners = liveLines.filter((l) => [P1, P2, P3].some((p) => l.includes(p)) && /[◐◓◑◒]/.test(l));
+    assert.equal(stageSpinners.length, 1, `exactly one stage executes at a time, pane:\n${live}`);
     assert.ok(!live.includes('CLICK-FINAL-START-729'), 'live capture must predate the final answer');
     // The marker actually rotates while the stage runs. Poll instead of
     // sampling once: a capture can race the one-second tick and read the
@@ -341,13 +343,14 @@ test('fullscreen stage titles toggle by click, stay spaced from the answer, and 
     const i2 = lines.findIndex((l) => l.includes(P2));
     const i3 = lines.findIndex((l) => l.includes(P3));
     const iF = lines.findIndex((l) => l.includes('CLICK-FINAL-START-729'));
-    assert.ok(i1 >= 0 && i2 === i1 + 1 && i3 === i2 + 1, `consecutive stages stay compact (no blank line between titles): ${i1},${i2},${i3}, pane:\n${settled}`);
+    assert.ok(i1 >= 0 && i1 < i2 && i2 < i3, `all three stages stay in order: ${i1},${i2},${i3}, pane:\n${settled}`);
+    assert.ok(lines.slice(i1, i3 + 1).every((l, idx) => idx === 0 || l.trim() !== ''), `stages and their visible failure details stay compact without blank lines: ${i1},${i2},${i3}, pane:\n${settled}`);
     assert.ok(iF === i3 + 2 && lines[i3 + 1]!.trim() === '', `exactly one blank line separates the progress group from the answer: ${i3},${iF}, pane:\n${settled}`);
     assert.match(lines[i1]!, /✓/, `first stage done after its result pairs: ${lines[i1]}`);
-    assert.match(lines[i1]!, /已完成/);
+    assert.ok(!lines[i1]!.includes('已完成'), `completed stage uses a compact marker: ${lines[i1]}`);
     assert.match(lines[i2]!, /failed/, `the failed stage stays marked: ${lines[i2]}`);
-    assert.match(lines[i3]!, /已完成/);
-    assert.ok(!settled.includes('执行中') && !settled.includes('结果待回填'), `no live status may survive the turn, pane:\n${settled}`);
+    assert.match(lines[i3]!, /✓/, `third stage done after its result pairs: ${lines[i3]}`);
+    assert.ok(!settled.includes('执行中') && !settled.includes('结果待回填') && !settled.includes('已完成'), `no verbose live status or orphan completed line may survive the turn, pane:\n${settled}`);
     assert.ok(!settled.includes('CLICK-ALPHA-HEAD') && !settled.includes('CLICK-BETA-HEAD'), 'collapsed stages flush no raw output');
     assert.equal(up.requests.length, 4, 'three tool rounds + one final request, no extra request');
 
@@ -355,13 +358,17 @@ test('fullscreen stage titles toggle by click, stay spaced from the answer, and 
     s.send('草稿-729');
     await s.waitFor((p) => p.includes('草稿-729'), 5000, 'draft typed into the editor');
 
-    // Click the first stage: its call becomes visible with parameters and
-    // the latest 4 lines; clicking the call itself expands the full output.
+    // Click the first stage: its completed call shows its header only by
+    // default; clicking the call itself expands the full raw output.
     await clickTitle(s.capture(), P1);
-    await s.waitFor((p) => p.includes('A.txt') && p.includes('alpha-filler-11'), 8000, 'first stage expanded by click with call params and latest 4 lines');
+    await s.waitFor((p) => p.includes('A.txt') && !p.includes('CLICK-ALPHA-HEAD'), 8000, 'first stage expanded by click with call header only');
     let pane = s.capture();
     assert.ok(pane.includes(P1), `the expanded stage keeps its title visible, pane:\n${pane}`);
-    assert.ok(!pane.includes('CLICK-ALPHA-HEAD'), `a collapsed call shows the latest 4 lines, not the full output, pane:\n${pane}`);
+    const expandedStageLine = pane.split('\n').find((l) => l.includes(P1));
+    const expandedCallLine = pane.split('\n').find((l) => l.includes('⏺') && l.includes('A.txt'));
+    assert.ok(expandedStageLine && !expandedStageLine.includes('✓'), `an expanded stage title carries no check of its own: ${expandedStageLine}`);
+    assert.ok(expandedCallLine && expandedCallLine.includes('✓'), `the expanded call header carries the one check: ${expandedCallLine}`);
+    assert.ok(!pane.includes('alpha-filler-11') && !pane.includes('CLICK-ALPHA-HEAD'), `a completed call is collapsed by default, pane:\n${pane}`);
     assert.ok(!pane.includes('CLICK-BETA-HEAD'), `clicking one stage must not expand another, pane:\n${pane}`);
     assert.ok(pane.includes('草稿-729'), `the editor draft survives the click, pane:\n${pane}`);
 
@@ -374,10 +381,10 @@ test('fullscreen stage titles toggle by click, stay spaced from the answer, and 
     assert.ok(/\(\d+ lines, \d+ bytes\)/.test(pane), `expanded call keeps result statistics, pane:\n${pane}`);
     assert.ok(pane.includes('草稿-729'), `the editor draft survives the call click, pane:\n${pane}`);
 
-    // Click the call header again: it collapses back to the latest 4 lines
+    // Click the call header again: it collapses back to its header only
     // while the stage stays expanded.
     await clickTitle(s.capture(), 'A.txt');
-    await s.waitFor((p) => !p.includes('CLICK-ALPHA-HEAD') && p.includes('alpha-filler-11'), 8000, 'first call collapsed by second click');
+    await s.waitFor((p) => !p.includes('CLICK-ALPHA-HEAD') && !p.includes('alpha-filler-11') && p.includes('A.txt'), 8000, 'first call collapsed by second click');
     pane = s.capture();
     assert.ok(pane.includes(P1) && pane.includes('A.txt'), `stage stays expanded while its call collapses, pane:\n${pane}`);
 
@@ -385,14 +392,16 @@ test('fullscreen stage titles toggle by click, stay spaced from the answer, and 
     await clickTitle(s.capture(), P1);
     await s.waitFor((p) => !p.includes('A.txt') && p.includes(P1), 8000, 'first stage collapsed by second click');
     pane = s.capture();
+    const collapsedStageLine = pane.split('\n').find((l) => l.includes(P1));
+    assert.ok(collapsedStageLine && collapsedStageLine.includes('✓'), `collapsing restores the stage check: ${collapsedStageLine}`);
     assert.ok(pane.includes(P1) && pane.includes('草稿-729'), `title and draft survive the collapse, pane:\n${pane}`);
 
     // The second progress group toggles independently of the first.
     await clickTitle(s.capture(), P3);
-    await s.waitFor((p) => p.includes('B.txt') && p.includes('beta-filler-11'), 8000, 'third stage expanded by click');
+    await s.waitFor((p) => p.includes('B.txt') && !p.includes('CLICK-BETA-HEAD'), 8000, 'third stage expanded by click');
     pane = s.capture();
     assert.ok(!pane.includes('CLICK-ALPHA-HEAD'), `the first stage stays collapsed while the third expands, pane:\n${pane}`);
-    assert.ok(!pane.includes('CLICK-BETA-HEAD'), `the third call starts collapsed with latest 4 lines, pane:\n${pane}`);
+    assert.ok(!pane.includes('beta-filler-11'), `the completed third call starts collapsed without output preview, pane:\n${pane}`);
     await clickTitle(s.capture(), 'B.txt');
     await s.waitFor((p) => p.includes('CLICK-BETA-HEAD'), 8000, 'third call expanded by click');
     pane = s.capture();
@@ -440,6 +449,9 @@ test('fullscreen stage titles toggle by click, stay spaced from the answer, and 
     const bottomPane = s.capture();
     assert.ok(bottomPane.includes('CLICK-BETA-HEAD'), `third stage details visible one page above the bottom, pane:\n${bottomPane}`);
     await clickTitle(bottomPane, P3);
+    // The click's re-render lands asynchronously: wait for the collapsed
+    // state before sweeping, so the sweep never races the toggle.
+    await s.waitFor((p) => !p.includes('CLICK-BETA-HEAD'), 5000, 'third stage collapsed by the scrolled click');
     const afterScrollClick = (await sweepUp()).join('\n');
     assert.ok(!afterScrollClick.includes('CLICK-BETA-HEAD'), `the scrolled click must collapse the third stage everywhere, pages:\n${afterScrollClick}`);
     assert.ok(afterScrollClick.includes('CLICK-ALPHA-HEAD'), `the first stage stays expanded after the scrolled click, pages:\n${afterScrollClick}`);
@@ -461,12 +473,13 @@ test('fullscreen stage titles toggle by click, stay spaced from the answer, and 
   }
 });
 
-test('fullscreen overlong purpose and long-wait stall never name tools or paths', async () => {
+test('fullscreen overlong purpose and long-wait stall name the tool but no path', async () => {
   // Regression: a purpose line that outgrows the limit after its valid
   // first chunk streamed must not leave a stale tool-list fragment on
-  // screen (the full response carries no compliant purpose), and a wait
-  // that outlives the stall threshold must keep the wait duration and
-  // the interrupt key while naming no tool and no path.
+  // screen (the full response carries no compliant purpose, so the
+  // stage names its tool), and a wait that outlives the stall
+  // threshold must keep the wait duration and the interrupt key while
+  // the stall line itself names no tool and no path.
   // First chunk: 19 chars, a valid purpose fragment. Second chunk:
   // continuation of the same line, pushing the whole line past 60.
   const up = await scriptedUpstream([
@@ -493,15 +506,16 @@ test('fullscreen overlong purpose and long-wait stall never name tools or paths'
     await s.waitFor(READY, 20000, 'MYOS ready screen');
 
     s.submit('请读一下文件确认内容');
-    await s.waitFor((p) => /^\s*(?:[◐◓◑◒] 处理中…|✓ 已完成|⏺ 等待结果)\s*$/m.test(p), 20000, 'neutral stage line for the overlong round');
+    await s.waitFor((p) => /^\s*[◐◓◑◒✓…] read\s*$/m.test(p), 20000, 'tool-named stage line for the overlong round');
     const live = s.capture();
     assert.ok(!live.includes('正在读取'), `the stale fragment must not appear, pane:\n${live}`);
     assert.ok(!live.includes('A.txt') && !live.includes('B.txt'), `no path may appear, pane:\n${live}`);
     assert.ok(!live.includes('【目的】') && !live.includes('read 正在读取'), `the full overlong line must not appear, pane:\n${live}`);
-    assert.ok(!/⏺ read\b/.test(live), `no tool name may appear, pane:\n${live}`);
+    assert.ok(!/⏺ read\b/.test(live) && live.split('\n').some((l) => /[◐◓◑◒✓…] read\s*$/.test(l)), `the stage names the tool without a call header or path, pane:\n${live}`);
     await s.waitFor((p) => p.includes('OVERLONG-DONE-729') && /r-[0-9a-f]+ ok/.test(p), 20000, 'settled final answer after rescan');
     const done1 = s.capture();
     assert.ok(!done1.includes('正在读取') && !done1.includes('A.txt'), `collapsed state must stay clean, pane:\n${done1}`);
+    assert.ok(done1.split('\n').some((l) => l.includes('✓') && /\bread\b/.test(l)), `collapsed overlong stage names the tool, pane:\n${done1}`);
 
     s.submit('再确认一遍');
     await s.waitFor((p) => p.includes('无新进度'), 25000, 'stall line after a long wait');
@@ -509,7 +523,8 @@ test('fullscreen overlong purpose and long-wait stall never name tools or paths'
     assert.ok(stalled.includes('Ctrl-C'), `the interrupt key stays during a long wait, pane:\n${stalled}`);
     assert.ok(/\d+s/.test(stalled), `the wait duration stays during a long wait, pane:\n${stalled}`);
     assert.ok(stalled.includes('处理中…'), `visible progress is retained, pane:\n${stalled}`);
-    assert.ok(!stalled.includes('read') && !stalled.includes('A.txt'), `a long wait must name no tool and no path, pane:\n${stalled}`);
+    const stallLine = stalled.split('\n').find((l) => l.includes('无新进度')) ?? '';
+    assert.ok(!stallLine.includes('read') && !stallLine.includes('A.txt'), `the stall line itself names no tool and no path: ${stallLine}`);
     await s.waitFor((p) => p.includes('WAIT-DONE-729'), 20000, 'final answer after the long wait');
     const done2 = s.capture();
     assert.ok(done2.includes('WAIT-DONE-729') && !done2.includes('OVERLONG-HEAD-729'), `the second answer lands without raw output, pane:\n${done2}`);
@@ -559,6 +574,48 @@ test('fullscreen fast tool round public progress shows once before the tool', as
     assert.equal(settled.split('\n').filter((l) => l.includes(PURPOSE)).length, 1, `purpose shows exactly once, pane:\n${settled}`);
     assert.ok(settled.indexOf(PROGRESS) < settled.indexOf(PURPOSE), `progress stays before the tool stage, pane:\n${settled}`);
     assert.ok(settled.indexOf(PURPOSE) < settled.indexOf('FAST-FINAL-729'), 'the final answer follows the tool stage');
+    assert.equal(up.requests.length, 2, 'one tool round + one final request, no extra request');
+  } finally {
+    await s.stop();
+  }
+});
+
+test('fullscreen fast purposeless round: late progress backfill rebinds the marker and shows only the action', async () => {
+  // One fast purposeless tool round whose public progress arrives
+  // with the committed round (no purpose marker). Whether the live
+  // watch or the transcript rescan delivers the progress, the stage
+  // marker must ride that progress line in action-only form: the
+  // recap prefix never shows, there is no bare check line, and the
+  // final answer stays verbatim.
+  const PROGRESS = '已收到目标，正在定位文件。';
+  const ACTION = '定位文件';
+  const up = await scriptedUpstream([
+    { delayFirstByteMs: 150, text: PROGRESS, toolCall: { name: 'read', arguments: JSON.stringify({ path: 'A.txt' }) } },
+    { delayFirstByteMs: 2500, text: 'FAST-PURPOSELESS-FINAL-729' },
+  ]);
+  const s = new MyosSession({
+    target: TARGET,
+    upstream: up,
+    files: { 'A.txt': fileBody('FAST-PURPOSELESS-HEAD', 'alpha') },
+  });
+  try {
+    s.start();
+    await s.waitFor(READY, 20000, 'MYOS ready screen');
+    s.submit('请总结文件');
+    await s.waitFor((p) => p.includes(ACTION), 20000, 'action-only progress visible live, before the final answer');
+    const live = s.capture();
+    assert.ok(!live.includes('FAST-PURPOSELESS-FINAL-729'), 'live capture must predate the final answer');
+    assert.ok(!live.includes('已收到目标'), `the recap prefix is not shown live, pane:\n${live}`);
+    assert.ok(!live.split('\n').some((l) => l.trim() === '✓'), `no bare check line live, pane:\n${live}`);
+    await s.waitFor((p) => p.includes('FAST-PURPOSELESS-FINAL-729') && /r-[0-9a-f]+ ok/.test(p), 20000, 'settled final answer after rescan');
+    await sleep(300);
+    const settled = s.capture();
+    const actionLine = settled.split('\n').find((l) => l.includes(ACTION) && !l.includes('▸'));
+    assert.ok(actionLine && actionLine.includes('✓'), `the marker rides the action-only progress line: ${actionLine}`);
+    assert.ok(!settled.includes('已收到目标'), `the recap prefix is not shown after the rescan, pane:\n${settled}`);
+    assert.ok(!settled.split('\n').some((l) => l.trim() === '✓'), `no bare check line after the rescan, pane:\n${settled}`);
+    assert.ok(settled.includes('FAST-PURPOSELESS-FINAL-729'), `the final answer stays verbatim, pane:\n${settled}`);
+    assert.ok(settled.indexOf(ACTION) < settled.indexOf('FAST-PURPOSELESS-FINAL-729'), 'progress stays before the final answer');
     assert.equal(up.requests.length, 2, 'one tool round + one final request, no extra request');
   } finally {
     await s.stop();
@@ -687,15 +744,19 @@ test('fullscreen ten calls (about 50 KB expanded) partition, highlight and recov
       const failedStage = collapsed.split('\n').find((l) => l.includes(TEN_P2));
       assert.ok(failedStage?.includes('failed'), `the failing stage stays marked (${appearance}): ${failedStage}`);
       assert.equal(up.requests.length, 11, `ten tool rounds + one final request, no extra request (${appearance})`);
-      // Styling survives a real terminal: a background paint plus
-      // foreground codes on the collapsed block.
+      // Styling survives a real terminal without full-row red/green blocks:
+      // compact status markers stay foreground-styled and the stage rows
+      // never paint a status background.
       const collapsedAnsi = s.captureAnsi();
       // Representative styling samples for eye comparison: one ANSI
       // capture per appearance, kept in the temp dir for the reviewer.
       writeFileSync(join(tmpdir(), `myos-ten-${appearance}.collapsed.ansi.txt`), collapsedAnsi);
-      const bg = /48;2;\d+;\d+;\d+/.exec(collapsedAnsi)?.[0];
-      assert.ok(bg, `the stage block paints its background (${appearance}), ansi:\n${collapsedAnsi}`);
-      seenBg.push(bg);
+      for (const statusBg of ['48;2;45;68;55', '48;2;68;44;44', '48;2;230;243;233', '48;2;253;237;237']) {
+        assert.ok(!collapsedAnsi.includes(statusBg), `the collapsed view paints no status block background (${appearance}): ${statusBg}`);
+      }
+      const purposeLineAnsi = collapsedAnsi.split('\n').find((l) => l.includes(TEN_P1)) ?? '';
+      assert.ok(purposeLineAnsi.includes('\x1b['), `the stage line keeps foreground styling (${appearance})`);
+      seenBg.push(purposeLineAnsi);
 
       s.key('C-o');
       await s.waitFor((p) => p.includes('工具输出已展开'), 5000, `expanded hint (${appearance})`);
@@ -804,7 +865,10 @@ test('fullscreen ten calls (about 50 KB expanded) partition, highlight and recov
       assert.ok(metaLine && metaLine.includes('\x1b['), `metadata is styled (${appearance})`);
       const headerLine = ansiLines.find((l) => /⏺ (read|bash)/.test(l.replace(/\x1b\[[0-9;]*m/g, '')));
       assert.ok(headerLine && headerLine.includes('\x1b['), `the header is styled (${appearance})`);
-      assert.ok(ansiAfter.includes('48;2;'), `backgrounds paint (${appearance})`);
+      assert.ok(ansiAfter.includes('\x1b['), `expanded view keeps ANSI styling (${appearance})`);
+      for (const statusBg of ['48;2;45;68;55', '48;2;68;44;44', '48;2;230;243;233', '48;2;253;237;237']) {
+        assert.ok(!ansiAfter.includes(statusBg), `the expanded view paints no full-row status block (${appearance}): ${statusBg}`);
+      }
       writeFileSync(join(tmpdir(), `myos-ten-${appearance}.expanded.ansi.txt`), ansiAfter);
       for (let i = 0; i < 45; i++) { s.key('PageDown'); await sleep(130); }
       await s.waitFor((p) => p.includes('TEN-FINAL-END-729'), 5000, `back at the bottom again (${appearance})`);
@@ -832,12 +896,12 @@ test('fullscreen ten calls (about 50 KB expanded) partition, highlight and recov
       const row = rowOf(s.capture(), TEN_P1);
       assert.ok(row >= 0, `the first stage title is visible before clicking (${appearance})`);
       await clickAt(row + 1);
-      await s.waitFor((p) => p.includes('ten0.ts') && p.includes('TEN-c00-130'), 8000, `clicked stage expanded with call params and latest lines (${appearance})`);
+      await s.waitFor((p) => p.includes('ten0.ts') && !p.includes('TEN-c00-001'), 8000, `clicked stage expanded with call header only (${appearance})`);
       let clicked = s.capture();
       assert.ok(clicked.includes(TEN_P1), 'the clicked stage keeps its title');
-      assert.ok(!clicked.includes('TEN-c00-001'), 'collapsed calls show only the latest 4 lines');
-      // Expand one call: full output appears; collapsing it restores the
-      // latest 4 lines and leaves the sibling call's state untouched.
+      assert.ok(!clicked.includes('TEN-c00-130'), 'completed calls stay collapsed without an output preview');
+      // Expand one call: full raw output appears; collapsing it returns to
+      // the header only and leaves the sibling call's state untouched.
       const callRow = rowOf(s.capture(), 'ten0.ts');
       assert.ok(callRow >= 0, `first call header visible (${appearance})`);
       await clickAt(callRow + 1);
@@ -846,7 +910,7 @@ test('fullscreen ten calls (about 50 KB expanded) partition, highlight and recov
       assert.ok(clicked.includes(TEN_P1), 'the stage title stays visible while a call is expanded');
       const callRowAgain = rowOf(s.capture(), 'ten0.ts');
       await clickAt(callRowAgain + 1);
-      await s.waitFor((p) => !p.includes('TEN-c00-001') && p.includes('TEN-c00-130'), 8000, `clicked call collapsed (${appearance})`);
+      await s.waitFor((p) => !p.includes('TEN-c00-001') && !p.includes('TEN-c00-130') && p.includes('ten0.ts'), 8000, `clicked call collapsed (${appearance})`);
       // The sibling call toggles on its own and does not expand the first.
       const siblingRow = rowOf(s.capture(), 'ten1.ts');
       assert.ok(siblingRow >= 0, `sibling call header visible (${appearance})`);
@@ -855,7 +919,7 @@ test('fullscreen ten calls (about 50 KB expanded) partition, highlight and recov
       assert.ok(!s.capture().includes('TEN-c00-001'), 'toggling the sibling must not expand the first call');
       const siblingRowAgain = rowOf(s.capture(), 'ten1.ts');
       await clickAt(siblingRowAgain + 1);
-      await s.waitFor((p) => !p.includes('TEN-c01-001') && p.includes('TEN-c01-130'), 8000, `sibling call collapsed (${appearance})`);
+      await s.waitFor((p) => !p.includes('TEN-c01-001') && !p.includes('TEN-c01-130') && p.includes('ten1.ts'), 8000, `sibling call collapsed (${appearance})`);
       const stageRow = rowOf(s.capture(), TEN_P1);
       await clickAt(stageRow + 1);
       await s.waitFor((p) => !p.includes('ten0.ts') && p.includes(TEN_P1), 8000, `clicked stage collapsed (${appearance})`);
@@ -872,10 +936,10 @@ test('fullscreen ten calls (about 50 KB expanded) partition, highlight and recov
       await s.stop();
     }
   }
-  assert.notEqual(seenBg[0], seenBg[1], `light and dark paint different backgrounds: ${seenBg.join(' vs ')}`);
+  assert.notEqual(seenBg[0], seenBg[1], `light and dark style the stage markers differently: ${seenBg.join(' vs ')}`);
 });
 
-test('fullscreen per-call toggles keep siblings collapsed and show latest 4 lines by default', async () => {
+test('fullscreen per-call toggles keep siblings collapsed and completed calls collapsed by default', async () => {
   const SHORT_P = '核对两份短文件';
   const up = await scriptedUpstream([
     { delayFirstByteMs: 200, text: `【目的】${SHORT_P}`, toolCall: { name: 'read', arguments: JSON.stringify({ path: 'A.txt' }) } },
@@ -893,10 +957,11 @@ test('fullscreen per-call toggles keep siblings collapsed and show latest 4 line
     },
   });
   const rowOf = (pane: string, needle: string) => pane.split('\n').findIndex((l) => l.includes(needle));
-  // The submitted prompt echoes the same purpose substring, so only
-  // lines carrying a phase/status marker are stage titles.
-  const stageLinesOf = (pane: string) => pane.split('\n').filter((l) => l.includes(SHORT_P) && /[◐◓◑◒⏺✓✗⏸]/.test(l));
-  const stageRowOf = (pane: string) => pane.split('\n').findIndex((l) => l.includes(SHORT_P) && /[◐◓◑◒⏺✓✗⏸]/.test(l));
+  // The submitted prompt echoes the same purpose substring, so the
+  // user echo is excluded; a collapsed title carries a marker while
+  // an expanded one is the bare purpose heading.
+  const stageLinesOf = (pane: string) => pane.split('\n').filter((l) => l.includes(SHORT_P) && !l.includes('▸'));
+  const stageRowOf = (pane: string) => pane.split('\n').findIndex((l) => l.includes(SHORT_P) && !l.includes('▸'));
   const clickRow = async (row: number, col = 6) => {
     await sleep(600);
     s.send(`\u001b[<0;${col};${row + 1}M`);
@@ -913,24 +978,23 @@ test('fullscreen per-call toggles keep siblings collapsed and show latest 4 line
     assert.equal(stageLinesOf(pane).length, 1, `same-purpose calls share one stage, pane:\n${pane}`);
     assert.ok(!pane.includes('A1') && !pane.includes('B1'), 'collapsed stage hides call output');
     await clickRow(stageRowOf(pane));
-    await s.waitFor((p) => p.includes('A.txt') && p.includes('B.txt') && p.includes('A6') && p.includes('B6'), 8000, 'stage expands with both call parameters and latest 4 lines');
+    await s.waitFor((p) => p.includes('A.txt') && p.includes('B.txt'), 8000, 'stage expands with both call headers');
     pane = s.capture();
-    assert.ok(pane.includes('A3') && pane.includes('B3'), `latest 4 lines include line 3, pane:\n${pane}`);
-    assert.ok(!pane.includes('A1') && !pane.includes('B1'), `latest 4 lines omit the oldest lines, pane:\n${pane}`);
+    assert.ok(!pane.includes('A1') && !pane.includes('A6') && !pane.includes('B1') && !pane.includes('B6'), `completed calls stay collapsed without output previews, pane:\n${pane}`);
     // Expand A only: full A output appears, B stays collapsed.
     await clickRow(rowOf(s.capture(), 'A.txt'));
-    await s.waitFor((p) => p.includes('A1') && p.includes('A2'), 8000, 'call A expands to full output');
+    await s.waitFor((p) => p.includes('A1') && p.includes('A2') && p.includes('A6'), 8000, 'call A expands to full output');
     pane = s.capture();
-    assert.ok(pane.includes('B3') && pane.includes('B6'), 'sibling B stays visible and collapsed');
-    assert.ok(!pane.includes('B1') && !pane.includes('B2'), 'expanding A must not expand sibling B');
+    assert.ok(pane.includes('B.txt'), 'sibling B keeps its header');
+    assert.ok(!pane.includes('B1') && !pane.includes('B2') && !pane.includes('B6'), 'expanding A must not expand sibling B');
     // Expand B too: both stay expanded independently.
     await clickRow(rowOf(s.capture(), 'B.txt'));
-    await s.waitFor((p) => p.includes('B1') && p.includes('B2'), 8000, 'call B expands to full output');
+    await s.waitFor((p) => p.includes('B1') && p.includes('B2') && p.includes('B6'), 8000, 'call B expands to full output');
     pane = s.capture();
-    assert.ok(pane.includes('A1') && pane.includes('A2'), 'expanding B leaves A expanded');
-    // Collapse A only: A returns to latest 4 lines, B stays expanded.
+    assert.ok(pane.includes('A1') && pane.includes('A2') && pane.includes('A6'), 'expanding B leaves A expanded');
+    // Collapse A only: A returns to its header only, B stays expanded.
     await clickRow(rowOf(s.capture(), 'A.txt'));
-    await s.waitFor((p) => !p.includes('A1') && p.includes('A3') && p.includes('B1'), 8000, 'call A collapses without collapsing B');
+    await s.waitFor((p) => !p.includes('A1') && !p.includes('A6') && p.includes('A.txt') && p.includes('B1'), 8000, 'call A collapses without collapsing B');
     // Collapse the stage: both call blocks hide, the title remains.
     await clickRow(stageRowOf(s.capture()));
     await s.waitFor((p) => !p.includes('A.txt') && !p.includes('B.txt') && p.includes(SHORT_P), 8000, 'stage collapses again');
@@ -970,14 +1034,40 @@ test('fullscreen running bash previews four lines and settles before the answer'
     await s.waitFor(READY, 20000, 'ready');
     s.submit('go');
     await s.waitFor(p => p.includes('查看输出'), 10000, 'live stage');
+    await s.waitFor(p => /^ +106$/m.test(p), 4000, 'running stage keeps latest four lines visible without clicking');
+    const live = s.capture();
+    assert.ok(!live.includes('bash') && !live.includes(command), `the collapsed running stage names no tool or command, pane:\n${live}`);
+    assert.deepEqual(live.split('\n').map(l => l.trim()).filter(l => /^10\d$/.test(l)), ['103', '104', '105', '106']);
     const row = s.capture().split('\n').findIndex(l => l.includes('查看输出')) + 1;
-    s.send(`\x1b[<0;6;${row}M`);
-    s.send(`\x1b[<0;6;${row}m`);
-    await s.waitFor(p => p.includes(command) && /bash .*执行中/.test(p) && /^ +106$/m.test(p), 4000, 'running output');
+    s.send(`\u001b[<0;6;${row}M`);
+    s.send(`\u001b[<0;6;${row}m`);
+    await s.waitFor(p => p.includes(command) && /bash .*[◐◓◑◒]/.test(p) && /^ +106$/m.test(p), 4000, 'expanded running call keeps output');
     assert.equal(up.requests.length, 1);
     assert.deepEqual(s.capture().split('\n').map(l => l.trim()).filter(l => /^10\d$/.test(l)), ['103', '104', '105', '106']);
-    await s.waitFor(p => /bash .*已完成/.test(p) && /^ +finished$/m.test(p), 6000, 'committed output');
+    const callRow = s.capture().split('\n').findIndex(l => l.includes('⏺ bash')) + 1;
+    assert.ok(callRow > 0);
+    s.send(`\u001b[<0;6;${callRow}M`);
+    s.send(`\u001b[<0;6;${callRow}m`);
+    await s.waitFor(p => /^ +101$/m.test(p), 2000, 'running details open');
+    const detailRows = s.capture().split('\n').filter(l => /⏺ bash|id=|查看输出/.test(l));
+    assert.equal(detailRows.join(' ').match(/[◐◓◑◒]/g)?.length, 1, detailRows.join('\n'));
+    // Space the two clicks apart so the terminal treats them as distinct clicks.
+    await sleep(600);
+    const openRow = s.capture().split('\n').findIndex(l => l.includes('⏺ bash')) + 1;
+    assert.ok(openRow > 0);
+    s.send(`\u001b[<0;6;${openRow}M`);
+    await sleep(90);
+    s.send(`\u001b[<0;6;${openRow}m`);
+    // Once the call completes it collapses by default; the header keeps
+    // its compact done marker and the raw output is one click away.
+    await s.waitFor(p => /⏺ bash .*✓/.test(p) && !/^ +finished$/m.test(p), 8000, 'completed call collapses');
     assert.ok(!s.capture().includes('LOGS-DONE'));
+    const doneRow = s.capture().split('\n').findIndex(l => l.includes('⏺ bash')) + 1;
+    await sleep(600);
+    s.send(`\u001b[<0;6;${doneRow}M`);
+    await sleep(90);
+    s.send(`\u001b[<0;6;${doneRow}m`);
+    await s.waitFor(p => /^ +finished$/m.test(p), 6000, 'expanding the completed call restores raw output');
     await s.waitFor(p => p.includes('LOGS-DONE'), 10000, 'final answer');
   } finally { await s.stop(); }
 });

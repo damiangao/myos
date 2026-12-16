@@ -36,6 +36,8 @@ export interface ScriptEntry {
   toolCall?: { name: string; arguments?: string };
   /** unused: the harness executes the tool and issues a new request, so the next script is the reply after a tool call */
   afterToolText?: string;
+  /** final finish_reason for a text reply (default 'stop'; 'length' simulates a truncated answer) */
+  finishReason?: string;
   /** hang forever (for timeout tests); caller closes */
   hang?: boolean;
   /** HTTP status instead of 200 (e.g. 403 region rejection) */
@@ -112,14 +114,16 @@ async function writeScript(res: ServerResponse, model: string, s: ScriptEntry, a
       await wait(s.chunkDelayMs ?? 20);
     }
     if (pos < text.length) res.write(chunk(model, { content: text.slice(pos) }));
-    res.write(chunk(model, {}, 'stop', s.usage));
+    res.write(chunk(model, {}, s.finishReason ?? 'stop', s.usage));
     at.push(Date.now());
   }
   res.write('data: [DONE]\n\n');
   res.end();
 }
 
-export async function startFakeUpstream(scripts: ScriptEntry[]): Promise<FakeUpstream> {
+export type DynamicScriptHandler = (body: Record<string, unknown>, index: number) => ScriptEntry | Promise<ScriptEntry>;
+
+export async function startFakeUpstream(scripts: ScriptEntry[], dynamic?: DynamicScriptHandler): Promise<FakeUpstream> {
   const requests: RequestRecord[] = [];
   const sentAt: number[] = [];
   let qi = 0;
@@ -134,7 +138,7 @@ export async function startFakeUpstream(scripts: ScriptEntry[]): Promise<FakeUps
     }
     const chunks: Buffer[] = [];
     req.on('data', (c) => chunks.push(c as Buffer));
-    req.on('end', () => {
+    req.on('end', async () => {
       let body: any = {};
       try {
         body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
@@ -147,23 +151,35 @@ export async function startFakeUpstream(scripts: ScriptEntry[]): Promise<FakeUps
         body: body as Record<string, unknown>,
         at: Date.now(),
       });
-      // An unscripted request is a test bug or an app bug making extra
-      // calls. It must be visible, never silently served by repeating
-      // the last script: reply 500 and keep the record for assertions.
-      if (qi >= scripts.length) {
-        res.writeHead(500, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({
-          error: {
-            message: `unexpected extra request #${qi + 1}: no scripted reply (scripted ${scripts.length})`,
-            type: 'invalid_request_error',
-            code: 'unexpected_extra_request',
-          },
-        }));
+      let script: ScriptEntry;
+      if (dynamic) {
+        const index = qi++;
+        try {
+          script = await dynamic(body as Record<string, unknown>, index);
+        } catch (e) {
+          res.writeHead(500, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: String((e as Error)?.message ?? e), type: 'invalid_request_error' } }));
+          return;
+        }
+      } else {
+        // An unscripted request is a test bug or an app bug making extra
+        // calls. It must be visible, never silently served by repeating
+        // the last script: reply 500 and keep the record for assertions.
+        if (qi >= scripts.length) {
+          res.writeHead(500, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            error: {
+              message: `unexpected extra request #${qi + 1}: no scripted reply (scripted ${scripts.length})`,
+              type: 'invalid_request_error',
+              code: 'unexpected_extra_request',
+            },
+          }));
+          qi += 1;
+          return;
+        }
+        script = scripts[qi]!;
         qi += 1;
-        return;
       }
-      const script = scripts[qi]!;
-      qi += 1;
       if (script.status) {
         res.writeHead(script.status, { 'content-type': 'application/json' });
         res.end(script.statusBody ?? JSON.stringify({ error: { message: 'region unavailable', type: 'invalid_request_error', code: 'region_unavailable' } }));

@@ -54,9 +54,22 @@ export function viewportDiff(before: string, after: string): string {
   return out.join('\n');
 }
 
-/** Count visible tool-execution lines in a captured pane. */
+/**
+ * Count visible tool-execution lines in a captured pane.
+ * A bare status glyph alone is never enough: it can be a compact
+ * success marker, a wrapped inline marker or unrelated text, so
+ * counting it would invent a tool. A line counts only with
+ * tool-specific evidence: a call/purpose header, or a leading status
+ * marker followed by purpose/status text. Wait hints and progress
+ * lines carrying only a trailing inline marker do not count.
+ */
 export function countVisibleToolLines(pane: string): number {
-  return pane.split('\n').filter((l) => l.includes('⏺') || /^\s*[◐◓◑◒✓✗⏸] /.test(l)).length;
+  return pane.split('\n').filter((l) => {
+    if (l.includes('思考中') || l.includes('等待中')) return false;
+    if (l.includes('⏺')) return true;
+    const m = /^\s*[◐◓◑◒✓✗⏸…]\s+(.+\S)\s*$/.exec(l);
+    return Boolean(m);
+  }).length;
 }
 
 /**
