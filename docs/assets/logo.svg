@@ -1,17 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 268" role="img" aria-label="myos logo">
-  <defs>
-    <linearGradient id="badge" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#0F172A"/>
-      <stop offset="1" stop-color="#1E3A5F"/>
-    </linearGradient>
-    <linearGradient id="orbit" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#2DD4BF"/>
-      <stop offset="1" stop-color="#818CF8"/>
-    </linearGradient>
-  </defs>
-  <rect x="248" y="6" width="144" height="144" rx="36" fill="url(#badge)"/>
-  <path d="M 284 64 A 40 40 0 0 1 356 64" fill="none" stroke="url(#orbit)" stroke-width="7" stroke-linecap="round"/>
-  <path d="M 288 122 V 64 L 320 96 L 352 64 V 122" fill="none" stroke="#F8FAFC" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="362" cy="64" r="9" fill="#2DD4BF" stroke="#0F172A" stroke-width="3"/>
-  <text x="320" y="222" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="76" font-weight="800" letter-spacing="-2" fill="#0F172A">myos</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="440" height="342" viewBox="0 0 440 342" role="img" aria-label="myos">
+<g transform="translate(104 4) scale(.90625)"><defs>
+  <linearGradient id="ocean" x1="0.16" y1="0" x2="0.84" y2="1"><stop stop-color="#249BD8"/><stop offset=".58" stop-color="#196BC7"/><stop offset="1" stop-color="#2850B2"/></linearGradient>
+  <linearGradient id="palm" x1="0" y1="0" x2=".6" y2="1"><stop stop-color="#6586FA"/><stop offset="1" stop-color="#5841CE"/></linearGradient>
+  <clipPath id="earth"><circle cx="128" cy="79" r="67"/></clipPath>
+</defs>
+<circle cx="128" cy="79" r="67" fill="url(#ocean)"/>
+<g clip-path="url(#earth)">
+  <path fill="#94F2B9" stroke="#94F2B9" stroke-width=".65" stroke-linejoin="round" d="M111 61L120 60 126 57 130 61 135 62 137 59 146 61 152 72 157 79 164 77 160 83 154 88 151 94 152 102 147 106 147 111 139 121 132 122 127 112 123 101 125 96 120 88 118 84 111 84 107 86 100 85 94 80 93 72 101 64Z M158 101L163 97 161 108 157 111Z M105 56L103 50 110 49 114 45 111 42 118 41 120 36 131 33 137 29 138 22 150 18 170 14 200 20 207 77 187 84 181 75 176 69 169 72 159 76 152 65 149 57 140 56 135 51 136 57 132 54 125 48 128 55 122 50 118 48 113 55Z M111 40L106 33 108 31 114 39Z M58 78L70 79 77 87 89 92 85 100 81 108 78 120 60 126Z"/>
+</g>
+<g fill="url(#palm)"><path d="M122 233 C102 211 73 213 45 187 C26 171 22 151 18 128 L11 81 C10 70 21 68 26 79 L45 129 C41 140 52 154 74 166 C84 172 95 176 102 177 C75 162 48 145 53 132 C56 125 63 127 72 133 C85 142 102 147 114 159 C128 178 118 203 122 233 Z"/><path transform="translate(256 0) scale(-1 1)" d="M122 233 C102 211 73 213 45 187 C26 171 22 151 18 128 L11 81 C10 70 21 68 26 79 L45 129 C41 140 52 154 74 166 C84 172 95 176 102 177 C75 162 48 145 53 132 C56 125 63 127 72 133 C85 142 102 147 114 159 C128 178 118 203 122 233 Z"/></g></g><g transform="translate(118 239) scale(1.29)"><g fill="none" stroke="#596A83" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14V41 M4 25 C4 8 24 8 24 25V41 M24 25 C24 8 44 8 44 25V41 M56 14L69 40 M82 14L68 46Q64 56 55 54"/><circle cx="106" cy="27.5" r="14"/><path d="M152 16 C144 9 130 13 131 21 C132 29 154 24 153 34 C152 43 138 45 130 38"/></g></g>
 </svg>
