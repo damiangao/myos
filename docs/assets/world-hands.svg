@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="myos">
+<defs>
+  <linearGradient id="ocean" x1="0.16" y1="0" x2="0.84" y2="1"><stop stop-color="#249BD8"/><stop offset=".58" stop-color="#196BC7"/><stop offset="1" stop-color="#2850B2"/></linearGradient>
+  <linearGradient id="palm" x1="0" y1="0" x2=".6" y2="1"><stop stop-color="#6586FA"/><stop offset="1" stop-color="#5841CE"/></linearGradient>
+  <clipPath id="earth"><circle cx="128" cy="79" r="67"/></clipPath>
+</defs>
+<circle cx="128" cy="79" r="67" fill="url(#ocean)"/>
+<g clip-path="url(#earth)">
+  <path fill="#94F2B9" stroke="#94F2B9" stroke-width=".65" stroke-linejoin="round" d="M111 61L120 60 126 57 130 61 135 62 137 59 146 61 152 72 157 79 164 77 160 83 154 88 151 94 152 102 147 106 147 111 139 121 132 122 127 112 123 101 125 96 120 88 118 84 111 84 107 86 100 85 94 80 93 72 101 64Z M158 101L163 97 161 108 157 111Z M105 56L103 50 110 49 114 45 111 42 118 41 120 36 131 33 137 29 138 22 150 18 170 14 200 20 207 77 187 84 181 75 176 69 169 72 159 76 152 65 149 57 140 56 135 51 136 57 132 54 125 48 128 55 122 50 118 48 113 55Z M111 40L106 33 108 31 114 39Z M58 78L70 79 77 87 89 92 85 100 81 108 78 120 60 126Z"/>
+</g>
+<g fill="url(#palm)"><path d="M122 233 C102 211 73 213 45 187 C26 171 22 151 18 128 L11 81 C10 70 21 68 26 79 L45 129 C41 140 52 154 74 166 C84 172 95 176 102 177 C75 162 48 145 53 132 C56 125 63 127 72 133 C85 142 102 147 114 159 C128 178 118 203 122 233 Z"/><path transform="translate(256 0) scale(-1 1)" d="M122 233 C102 211 73 213 45 187 C26 171 22 151 18 128 L11 81 C10 70 21 68 26 79 L45 129 C41 140 52 154 74 166 C84 172 95 176 102 177 C75 162 48 145 53 132 C56 125 63 127 72 133 C85 142 102 147 114 159 C128 178 118 203 122 233 Z"/></g>
+</svg>
