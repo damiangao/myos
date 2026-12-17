@@ -827,11 +827,11 @@ export async function main(argv: string[]): Promise<number> {
       session: async () => {
         const { model, thinkingLevel } = await session.settings();
         const s = await session.stats();
-        const pct = s.contextWindow ? `${Math.round((s.contextTokens / s.contextWindow) * 100)}%` : '?';
+        const pct = s.contextTokens != null && s.contextWindow ? `${Math.round((s.contextTokens / s.contextWindow) * 100)}%` : '?';
         return [
           `会话 ${session.id}${homeMod.getSessionName(projHome, session.id) ? `（${homeMod.getSessionName(projHome, session.id)}）` : ''}`,
           `模型 ${model ? `${model.provider}/${model.modelId}` : '?'} · 档位 ${thinkingLevel}`,
-          `上下文 ${pct}（${s.contextTokens}/${s.contextWindow}）`,
+          `上下文 ${pct}（${s.contextTokens ?? '未知'}/${s.contextWindow}）`,
           `累计 ↑${s.input} ↓${s.output} R${s.cacheRead} W${s.cacheWrite} · $${s.cost.toFixed(4)}`,
         ].join('\n');
       },
@@ -857,7 +857,7 @@ export async function main(argv: string[]): Promise<number> {
         const items = await session.history(200);
         const body = items.map((m) => (m.role === 'user' ? `## 你\n\n${m.text}` : `${m.text}`)).join('\n\n');
         const s = await session.stats();
-        writeFileSync(target, `# 会话 ${session.id}\n\n上下文 ${s.contextTokens} tok · 累计 $${s.cost.toFixed(4)}\n\n${body}\n`);
+        writeFileSync(target, `# 会话 ${session.id}\n\n上下文 ${s.contextTokens == null ? '未知' : `${s.contextTokens} tok`} · 累计 $${s.cost.toFixed(4)}\n\n${body}\n`);
         return `已导出 ${target}`;
       },
       model: async (name?: string) => {

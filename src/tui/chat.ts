@@ -719,7 +719,7 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
     footer.set({
       pwd: `${opt.cwd ?? ''}${opt.branch ? ` (${opt.branch})` : ''}${(info?.session ?? opt.sessionId) ? ` · ${info?.session ?? opt.sessionId}` : ''}`,
       model: info?.model ?? opt.modelLabel ?? '',
-      usage: info?.usage ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, contextWindow: 0, autoCompact: true },
+      usage: info?.usage ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: null, contextWindow: 0, autoCompact: true },
     });
     tui.requestRender();
   };

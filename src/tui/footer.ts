@@ -17,7 +17,8 @@ export interface FooterUsage {
   cacheRead: number;
   cacheWrite: number;
   cost: number;
-  contextTokens: number;
+  /** Null when the live context size is not known yet (pi shows `?` then). */
+  contextTokens: number | null;
   contextWindow: number;
   autoCompact: boolean;
 }
@@ -49,7 +50,9 @@ export function usageParts(u: FooterUsage): string[] {
   const auto = u.autoCompact ? ' (auto)' : '';
   // pi uses formatTokens' lowercase k here; stay consistent instead of spelling K
   const window = u.contextWindow ? formatTokens(u.contextWindow) : '?';
-  const pct = u.contextWindow ? `${Math.round((u.contextTokens / u.contextWindow) * 100)}%` : '?';
+  // Unknown context (no response yet, or only pre-compaction usage) is `?`,
+  // never 0%: 0% would claim an empty context that was never measured.
+  const pct = u.contextTokens != null && u.contextWindow ? `${Math.round((u.contextTokens / u.contextWindow) * 100)}%` : '?';
   parts.push(`${pct}/${window}${auto}`);
   return parts;
 }
@@ -106,7 +109,7 @@ export function renderFooter(opts: {
 export class Footer implements Component {
   private pwd = '';
   private model = '';
-  private usage: FooterUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, contextWindow: 0, autoCompact: true };
+  private usage: FooterUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: null, contextWindow: 0, autoCompact: true };
   private readonly dim: (s: string) => string;
 
   constructor(dim: (s: string) => string) {

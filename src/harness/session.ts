@@ -225,8 +225,12 @@ export interface SessionStats {
   cacheRead: number;
   cacheWrite: number;
   cost: number;
-  /** Context actually used by the last request (input + cacheRead + output) */
-  contextTokens: number;
+  /**
+   * Context used by the last request, or null when it is not known: no
+   * response yet, or the only responses are from before the latest
+   * compaction/reset (their usage describes the pre-compaction context).
+   */
+  contextTokens: number | null;
   contextWindow: number;
   autoCompact: boolean;
 }
@@ -434,6 +438,68 @@ async function findEntry(conv: any, id: any, maxPages = 10): Promise<any> {
     if (!cursor || !items.length) return undefined;
   }
   return undefined;
+}
+
+/**
+ * Tokens one response occupied, exactly as pi-ai's calculateContextTokens:
+ * the provider total when it reports one, else every disjoint bucket.
+ * pi-ai normalizes usage so input excludes cacheRead/cacheWrite (e.g.
+ * OpenAI subtracts cached tokens from prompt tokens; Anthropic reports
+ * them as separate counters), and reasoning/cacheWrite1h are subsets of
+ * output/cacheWrite, so summing the four buckets never double-counts.
+ * Omitting cacheWrite undercounts every cache-populating request.
+ */
+export function contextTokensFromUsage(usage: any): number {
+  if (!usage) return 0;
+  return usage.totalTokens || ((usage.input ?? 0) + (usage.output ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0));
+}
+
+/** Stop reasons whose usage must not describe the live context (pi/durable agree). */
+const CONTEXT_EXCLUDED_STOP = new Set(['aborted', 'error', 'deferred']);
+
+/**
+ * Whether a response's usage may describe the live context. The live path
+ * and reopen recovery share this predicate, so the same transcript cannot
+ * read differently before and after a reopen: a zero-token usage object is
+ * no measurement at all, exactly as pi's getLastAssistantUsage requires.
+ */
+export function isUsableContextUsage(usage: any, stopReason?: string): boolean {
+  return Boolean(usage) && !CONTEXT_EXCLUDED_STOP.has(stopReason ?? '') && contextTokensFromUsage(usage) > 0;
+}
+
+/**
+ * Last usable assistant usage in entries ordered newest first, or undefined
+ * when a compaction/reset head marker comes first: usage recorded before
+ * that marker describes the pre-compaction context, never the live one.
+ */
+export function lastContextUsageFromEntries(entriesDesc: readonly any[]): any | undefined {
+  for (const it of entriesDesc) {
+    if (it?.kind === 'pi.compaction' || it?.kind === 'pi.reset') return undefined;
+    const msgs: any[] = it?.model ?? [];
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (m?.role !== 'assistant') continue;
+      if (isUsableContextUsage(m.usage, m.stopReason)) return m.usage;
+    }
+  }
+  return undefined;
+}
+
+/** Recover the live-context usage of a reopened session from its transcript. */
+async function loadLastContextUsage(conv: any, maxPages = 50): Promise<any | undefined> {
+  const collected: any[] = [];
+  let cursor: any;
+  for (let page = 0; page < maxPages; page++) {
+    const got: any = await conv.entries({ order: 'descending' } as any, 100, cursor, BACKGROUND_CONTEXT);
+    const items: any[] = got?.items ?? got?.entries ?? [];
+    if (!items.length) break;
+    collected.push(...items);
+    if (lastContextUsageFromEntries(collected) !== undefined) break;
+    if (items.some((it) => it?.kind === 'pi.compaction' || it?.kind === 'pi.reset')) break;
+    cursor = got?.next;
+    if (!cursor) break;
+  }
+  return lastContextUsageFromEntries(collected);
 }
 
 function textOf(content: unknown): string {
@@ -869,8 +935,8 @@ export async function openSession(o: OpenSessionOptions): Promise<HarnessSession
   }
 
   let pendingExport: Promise<unknown> | null = null;
-  /** Usage of the latest response, used to compute context fill */
-  let lastUsage: any;
+  /** Usage of the latest response, used to compute context fill. Recovered from the transcript on open, so a resumed session does not restart at zero. */
+  let lastUsage: any = await loadLastContextUsage(conv).catch(() => undefined);
   let otelWarned = false;
   /** Run id of the turn in flight: the parent id delegation events point at */
   let currentRunId: string | undefined;
@@ -2751,6 +2817,8 @@ export async function openSession(o: OpenSessionOptions): Promise<HarnessSession
         opts.onProgress?.({ kind: 'toolResult', name, text, isError, ...(callId ? { callId } : {}), ...(blocks ? { blocks } : {}) });
       };
       const onProgress = (p: Progress) => {
+        // An auto-compaction replaces the context: pre-compaction usage no longer describes it.
+        if (p.kind === 'compacted') lastUsage = undefined;
         if (p.kind === 'compacted') emit({ type: 'context.compacted', payload: { trigger: p.trigger, blocking: p.blocking, attempt: p.attempt } });
         if (p.kind === 'tool') {
           // The throttled live partial can lose a fast tool round's public
@@ -2948,6 +3016,11 @@ export async function openSession(o: OpenSessionOptions): Promise<HarnessSession
           // text path re-rendered a purpose line the stream had filtered.
           // The remaining text passes through unchanged.
           answer = stripPurposeLines(textOf(last.content));
+          // Record this response's usage even when its text is empty: the
+          // context still grew by that request. Aborted/error and
+          // zero-token responses never describe the live context, so they
+          // stay out (the same predicate reopen recovery uses).
+          if (isUsableContextUsage(last.usage, last.stopReason)) lastUsage = last.usage;
           if (!answer.trim()) {
             status = 'failed';
             emit({ type: 'node.failed', node_id: 'turn-1', payload: { reason: 'empty_answer', stop_reason: last.stopReason } });
@@ -2957,7 +3030,6 @@ export async function openSession(o: OpenSessionOptions): Promise<HarnessSession
               ? o.models.getModel(last.provider, last.model)
               : undefined;
             const cost = active && last.usage ? calculateCost(active, last.usage) : undefined;
-            if (last.usage) lastUsage = last.usage;
             emit({
               type: 'node.succeeded',
               node_id: 'turn-1',
@@ -3132,6 +3204,9 @@ export async function openSession(o: OpenSessionOptions): Promise<HarnessSession
       const settled: any = await harness.waitForTask(taskId, BACKGROUND_CONTEXT).catch(() => undefined);
       const outcome = settled?.state?.outcome;
       const finish = (status: CompactStatus, summaryChars = 0, error?: string) => {
+        // A landed summary replaces the context: the previous response's
+        // usage describes the pre-compaction context and must not be shown.
+        if (status === 'compacted') lastUsage = undefined;
         if (status !== 'noop') {
           store.append({
             type: 'context.compacted',
@@ -3186,10 +3261,9 @@ export async function openSession(o: OpenSessionOptions): Promise<HarnessSession
       }
       // The cost harness records depends on prices carried by the model;
       cost = sum?.cost?.total ?? 0;
-      const last = lastUsage ?? {};
       return {
         input, output, cacheRead, cacheWrite, cost,
-        contextTokens: (last.input ?? 0) + (last.cacheRead ?? 0) + (last.output ?? 0),
+        contextTokens: lastUsage ? contextTokensFromUsage(lastUsage) : null,
         contextWindow: active?.contextWindow ?? 0,
         autoCompact: true,
       };
