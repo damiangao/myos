@@ -52,3 +52,4 @@
 | 0242 | 委派复审返工：实际子会话权限、初始化取消、按轮用量、失败用量 | closed | 0 | +4 | ~1h |
 | 0243 | OTLP 导出漏 trace：中断轮也导出、close 全量 flush | closed | 0 | +3 | ~1h |
 | 0244 | 新进程自动加载私有 otel.env（白名单/0600/不混用） | closed | 0 | +3 | ~1h |
+| 0245 | 默认 reviewer 首次派发路由到 weak | closed | 0 | 0 | ~20min |

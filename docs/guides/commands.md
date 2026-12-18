@@ -45,7 +45,7 @@ Keys never enter the repo: myos reads `apiKeyEnv` first (`strong`: `MYOS_NEXUS_K
 
 Legacy `delegate(task)` / `delegate(tasks: [string])` calls keep their behavior (weak tier by default, optional `role`). Structured parallel items are objects in `tasks` with a stable `id`, `task`, `deliverables`, `forbidden` changes, `role`, `model`, and `thinking`; duplicate IDs, missing fields, unknown roles, unconfigured models, or invalid thinking levels reject the whole batch before any child conversation or model request is created.
 
-Role defaults live in the profile's `roles` mapping (the default profile's real routes are unchanged); per-item `model`/`thinking` override the role default and must name a model configured by the profile (`weak`, `strong`, or a named model):
+Role defaults live in the profile's `roles` mapping. The shipped profile sets only `reviewer` to `weak`. In ordinary structured delegation, other roles without defaults require an explicit `model`. The example below shows a custom configuration; per-item `model`/`thinking` override the role default and must name a model configured by the profile (`weak`, `strong`, or a named model):
 
 ```yaml
 roles:

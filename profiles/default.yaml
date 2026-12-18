@@ -48,6 +48,12 @@ judge_calibrate:
   baseUrl: https://nexusacc.itssx.com/api/claude_code/mixed_cc_pro_max
   apiKeyEnv: MYOS_NEXUS_KEY
 
+# Structured delegate role defaults. reviewer must route on its first dispatch
+# without a per-item model; weak keeps it off the strong tier.
+roles:
+  reviewer:
+    model: weak
+
 # 可直接 /model 选中的命名模型（不占档位，供临时切换）
 models:
   opus:

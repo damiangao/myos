@@ -45,7 +45,7 @@ tiers:
 
 `delegate(task)` / `delegate(tasks: [字符串])` 的旧调用保持不变（默认 `weak` 档，`role` 仍可用）。新的并行结构化任务在 `tasks` 里传对象，逐项带稳定 `id`、`task`、`deliverables`（交付物）、`forbidden`（禁改项）、`role`、`model` 和 `thinking`；同批 ID 必须唯一，缺字段、未知角色、未配置模型或无效思考档位会在创建子会话和发请求前整批拒绝。
 
-角色默认模型与思考档位在 profile 的 `roles` 里配置（默认 profile 不改变原有实际路由）；逐项 `model`/`thinking` 显式覆盖角色默认，且只能指向 profile 已配置的模型（`weak` / `strong` / 命名模型）：
+角色默认模型与思考档位在 profile 的 `roles` 里配置。出厂配置只为 `reviewer` 指定了 `weak`。普通结构化委派中，其他没有默认模型的角色需要逐项指定 `model`。以下为自定义示例；逐项 `model`/`thinking` 显式覆盖角色默认，且只能指向 profile 已配置的模型（`weak` / `strong` / 命名模型）：
 
 ```yaml
 roles:
