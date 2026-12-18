@@ -59,6 +59,7 @@ test('child env is a whitelist: isolated HOME/MYOS_HOME, no host OTEL or secrets
   assert.equal(env.MYOS_HOME, '/tmp/e2e-home/.myos');
   assert.equal(env.PATH, '/usr/bin:/bin');
   assert.equal(env.MYOS_E2E_FAKE_KEY, 'fake-e2e-key');
+  assert.equal(env.MYOS_OTEL_ENABLED, '0', 'E2E must never export traces');
   assert.equal(env.NO_PROXY, '127.0.0.1,localhost');
   for (const k of Object.keys(env)) {
     assert.ok(!k.startsWith('OTEL_'), `host OTEL var leaked: ${k}`);

@@ -14,7 +14,7 @@ import { startFakeUpstream } from '../e2e/fake-upstream.ts';
 
 test('local recipe validation ignores invalid proxy settings', async () => {
   const recipe = fileURLToPath(new URL('../../examples/demo.recipe.yaml', import.meta.url));
-  await promisify(execFile)(process.execPath, [cli, 'check', recipe], { env: { http_proxy: 'invalid' }, timeout: 10000 });
+  await promisify(execFile)(process.execPath, [cli, 'check', recipe], { env: { http_proxy: 'invalid', MYOS_OTEL_ENABLED: '0' }, timeout: 10000 });
 });
 
 const cli = fileURLToPath(new URL('../../src/cli.ts', import.meta.url));
@@ -46,7 +46,7 @@ for (const mode of ['pi', 'env', 'native', 'native-legacy', 'bypass', 'disabled'
     const weak = { provider: 'lab', protocol: 'openai', baseUrl: `http://127.0.0.1:${target.port}/v1`, model: 'local-test' };
     const profile = join(home, 'profile.yaml');
     writeFileSync(profile, JSON.stringify({ profile: 1, id: 'test', tiers: { weak, strong: weak, local: null }, judge: weak }));
-    const env: NodeJS.ProcessEnv = { HOME: home, MYOS_HOME: home, LAB_API_KEY: 'fake' };
+    const env: NodeJS.ProcessEnv = { HOME: home, MYOS_HOME: home, LAB_API_KEY: 'fake', MYOS_OTEL_ENABLED: '0' };
     if (mode === 'env') env.HTTP_PROXY = url;
     if (mode === 'bypass') env.NO_PROXY = '127.0.0.1';
     if (mode === 'disabled') env.NODE_USE_ENV_PROXY = '0';

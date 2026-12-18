@@ -156,7 +156,11 @@ export function traceIdOf(runId: string): string {
   return hexId(`trace:${runId}`, 16);
 }
 
-/** Side-channel send: never throws, never blocks the main flow */
+/**
+ * Side-channel send: never throws, never blocks the main flow.
+ * TLS certificate verification stays ON (Node/undici default): no insecure
+ * agent and no NODE_TLS_REJECT_UNAUTHORIZED override anywhere in this path.
+ */
 export async function exportTraces(events: Event[], cfg: OtlpConfig): Promise<{ ok: boolean; error?: string }> {
   try {
     const body = JSON.stringify(buildTracePayload(events, cfg));
@@ -167,6 +171,8 @@ export async function exportTraces(events: Event[], cfg: OtlpConfig): Promise<{ 
       headers: { 'content-type': 'application/json', ...cfg.headers },
       body,
       signal: ctl.signal,
+      // Never carry credentials onto a redirect to another origin.
+      redirect: 'error',
     });
     clearTimeout(timer);
     if (!res.ok) {

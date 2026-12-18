@@ -65,6 +65,9 @@ export function buildChildEnv(input: {
   env.NO_PROXY = '127.0.0.1,localhost';
   env.no_proxy = '127.0.0.1,localhost';
   env.MYOS_E2E_FAKE_KEY = 'fake-e2e-key';
+  // Kill switch: keep E2E children from exporting at all, regardless of
+  // any OTEL_* vars the outer environment may carry.
+  env.MYOS_OTEL_ENABLED = '0';
   Object.assign(env, filterExtraEnv(input.extra));
   return env;
 }

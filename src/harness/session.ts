@@ -34,7 +34,8 @@ import { readState, renderState } from './state.ts';
 import { BUDGET, renderRecall, type MemoryProvider } from './memory.ts';
 import { bumpSession, currentSession, findSession, findSessionByConvId, legacyDbPath, listSessions, newSessionId, readDelegates, recordDelegate, recordSession, storeDbPath, taskInputPreview } from './home.ts';
 import { resolveTrust, type TrustDecision } from './trust.ts';
-import { configFromEnv, exportTraces } from '../telemetry/otlp.ts';
+import { exportTraces } from '../telemetry/otlp.ts';
+import { loadOtelConfig } from '../telemetry/otel-config.ts';
 import {
   GOAL_BLOCKED_MARKER, GOAL_REVIEW_MARKER,
   GoalDoc, addRoundCostDelta, addTerminalBackgroundCostsToGoal, auditGoalDelegation, decideGoalBackgroundWait, decideGoalRound, emptyGoalState, goalContinuationsUsed, goalEvidence, goalFileHash,
@@ -934,10 +935,35 @@ export async function openSession(o: OpenSessionOptions): Promise<HarnessSession
     if (thinkingLevel !== saved.thinkingLevel) await conv.configure({ thinkingLevel }, BACKGROUND_CONTEXT);
   }
 
-  let pendingExport: Promise<unknown> | null = null;
+  // Every scheduled export, not just the newest: close() must flush all of
+  // them, or exiting right after a turn drops earlier turns still in flight.
+  const pendingExports = new Set<Promise<unknown>>();
   /** Usage of the latest response, used to compute context fill. Recovered from the transcript on open, so a resumed session does not restart at zero. */
   let lastUsage: any = await loadLastContextUsage(conv).catch(() => undefined);
   let otelWarned = false;
+
+  // Side-channel export for one run's events: sent only with an OTEL endpoint
+  // configured; failures print one stderr line and never affect the run. Every
+  // ask() exit path (normal, aborted, timed out) must call this — a run that
+  // reached run.finished is a real trace even when it never submitted.
+  const scheduleExport = (runEvents: Event[]) => {
+    // Process env or the private otel.env file (never interactive, never
+    // a secret store); none means no export.
+    const otlp = loadOtelConfig();
+    if (!otlp) return;
+    // Not awaited: a slow endpoint would add one timeout per turn (3s default). close() waits for it.
+    const p = exportTraces(runEvents, otlp).catch((e) => ({ ok: false, error: String(e) })) as Promise<any>;
+    pendingExports.add(p);
+    void p.then((r: any) => {
+      pendingExports.delete(p);
+      // It used to speak only under MYOS_OTEL_VERBOSE=1, so "never connected" stayed invisible.
+      // Now each session warns at most once, including the backend's reason.
+      if (r && r.ok === false && !otelWarned) {
+        otelWarned = true;
+        process.stderr.write(`[otel] 导出失败：${r.error}（后端可能没收到，用 MYOS_OTEL_VERBOSE=1 看更多）\n`);
+      }
+    });
+  };
   /** Run id of the turn in flight: the parent id delegation events point at */
   let currentRunId: string | undefined;
   /** Cancellation of the turn in flight, propagated to delegated children */
@@ -2731,6 +2757,8 @@ export async function openSession(o: OpenSessionOptions): Promise<HarnessSession
         currentAbort = undefined;
         delegateUsed.delete(run_id);
         taskProgressEmitters.delete(run_id);
+        // This path never submitted, but the trace is still real: export it.
+        scheduleExport(events);
         return { run_id, status, answer: '', error: timedOut ? `timeout（${timeoutMs}ms）` : 'aborted_by_user', events, usage };
       }
 
@@ -2948,6 +2976,8 @@ export async function openSession(o: OpenSessionOptions): Promise<HarnessSession
         currentAbort = undefined;
         delegateUsed.delete(run_id);
         taskProgressEmitters.delete(run_id);
+        // Cancelled before dispatch: same trace as the pre-submit path.
+        scheduleExport(events);
         return { run_id, status, answer: '', error: timedOut ? `timeout（${timeoutMs}ms）` : 'aborted_by_user', events, usage };
       }
 
@@ -3153,20 +3183,7 @@ export async function openSession(o: OpenSessionOptions): Promise<HarnessSession
       delegateUsed.delete(run_id);
       taskProgressEmitters.delete(run_id);
 
-      // Side-channel export: sent only with an OTEL endpoint configured; failures print one stderr line and never affect the run
-      const otlp = configFromEnv();
-      if (otlp) {
-        // Not awaited: a slow endpoint would add one timeout per turn (3s default). close() waits for it.
-        pendingExport = exportTraces(events, otlp).catch((e) => ({ ok: false, error: String(e) })) as Promise<any>;
-        void pendingExport.then((r: any) => {
-          // It used to speak only under MYOS_OTEL_VERBOSE=1, so "never connected" stayed invisible.
-          // Now each session warns at most once, including the backend's reason.
-          if (r && r.ok === false && !otelWarned) {
-            otelWarned = true;
-            process.stderr.write(`[otel] 导出失败：${r.error}（后端可能没收到，用 MYOS_OTEL_VERBOSE=1 看更多）\n`);
-          }
-        });
-      }
+      scheduleExport(events);
 
       return { run_id, status, answer, error: failureDetail?.slice(0, 300), events, usage };
     },
@@ -3270,7 +3287,7 @@ export async function openSession(o: OpenSessionOptions): Promise<HarnessSession
     },
 
     async close() {
-      if (pendingExport) await pendingExport.catch(() => {});
+      await Promise.all([...pendingExports]).catch(() => {});
       unregisterBackgroundReporter();
       await harness.close(BACKGROUND_CONTEXT);
     },
