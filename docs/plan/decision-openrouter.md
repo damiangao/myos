@@ -36,7 +36,7 @@ node scripts/decision-replay.ts \
 |---|---|
 | 预检 1（认证 + 额度） | `GET /api/v1/key` |
 | 预检 2（模型/端点/定价） | `GET /api/v1/models/perplexity/pplx-decider-v1.3:free/endpoints` |
-| 推理 | `POST /api/v1/chat/completions` |
+| 推理 | `POST /api/v1/decisions` |
 | 可选后检（单次，不自动触发） | `GET /api/v1/key` |
 
 预检 1 读取剩余量，顺序固定：`data.remaining` →
@@ -47,17 +47,23 @@ node scripts/decision-replay.ts \
 （默认 ≥ 43；`--max-requests 100` 时 ≥ 123）；不足时只完成已发生的
 预检，零推理停止。
 
-预检 2 必须同时成立：返回的 `data.model` 与允许列表精确一致；
-`data.endpoints` 恰为 1 个；该端点的 `provider_name` 非空（固定）；
-其 `pricing` 恰好只含 `prompt`、`completion`、`request` 三费且均
-可解释为零（数值或字符串能解析为有限 0）。缺失、非零或未知
-计费字段不通过。
+预检 2 必须同时成立（保留 `data` 包装的原始对象）：`data.id` 精确
+等于允许的请求模型；`data.architecture.output_modalities` 含
+`decisions`；`data.endpoints` 恰为 1 个且其 `model_id` 等于允许
+的请求模型；该端点的 `provider_name` 非空（固定）；其 `pricing`
+的 `prompt`、`completion` 必须显式存在且可解释为零，`request`
+缺省按 0、出现必须为 0，`discount` 出现必须为 0；其余计费字段
+即使为 0 也保守拒绝。
 
 推理请求只含三字段：`model`、`state`（脱敏、限长 500 字的摘要序列化）、
-`questions`（每个允许值恰一个 noul 问题，顺序与 `valuesFor` 一致），
-不加入未确认字段。响应必须含与预检固定值一致的 `model` 与 `provider`、
-`questions`（每个允许值恰一次，概率为 [0,1] 内有限数）与
-`usage.cost`（有限数且严格等于 0）。
+`questions` 对象（模块内冻结、键为候选值，顺序与 `valuesFor` 一致；
+每题 `type: noul` 带冻结中文 `instructions` 与 `criteria.true/false`）。
+不发送 `messages` 或任何其他未确认字段。响应先校验 `usage.cost`
+（有限数且严格等于 0；费用异常优先锁停）；`model` 仅接受请求模型
+去 `:free` 的基名本身或基名加 `-YYYYMMDD` 8 位日期快照，二者之外
+一律拒绝且不猜测扩展；`provider` 必需且等于预检固定值；`answers`
+必须完整覆盖冻结问题键，每题 `type: noul` 且概率为 [0,1] 内有限
+数。旧 Chat Completions（`choices`/数组 `questions`）响应直接拒绝。
 
 阈值与映射（阈值 0.5）：恰有一个值概率 ≥ 0.5 时选中该值；
 显式选中 `unknown` 记为 `explicit-unknown`（与弃权区分）；
@@ -91,10 +97,10 @@ node scripts/decision-replay.ts \
 - 异常、日志、理由与落盘记录只含静态标签与 HTTP 状态，
   不含凭据、请求头或原始响应正文。`reason` 由本地模板生成；
   本协议不返回自由文本与证据引用，故 `refs` 恒为 `[]`。
-- `model_version` 形如 `or-proto-v1.r1.<provider>.<canonical-model>`
+- `model_version` 形如 `or-proto-v2.r2.<provider>.<base-model>`
   （归一为现有安全格式，≤64 字符）：适配器协议版本 + 问题/规则版本
-  + 固定提供方 + 规范响应模型。问题或判断规则变化必须递增规则
-  版本，避免旧结果被错误去重。
+  + 固定提供方 + 请求模型去 `:free` 的基名（不依赖响应快照）。
+  问题或判断规则变化必须递增规则版本，避免旧结果被错误去重。
 
 ## 5. 已知限制
 

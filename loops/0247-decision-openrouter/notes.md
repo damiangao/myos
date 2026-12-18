@@ -84,12 +84,37 @@
   `npm test` 721/721，typecheck / check-comments / spec:verify /
   `git diff --check` 全过。
 
+## 协议修正（最终版，2026-12-18）
+
+- **修正原因**：按最终任务契约，把自造 Chat Completions 协议
+  （`/api/v1/chat/completions`、`questions` 数组、响应
+  `questions[{value,probability}]`、自造 pricing 校验）改为官方
+  OpenRouter Decisions API；无 Chat Completions 回退保留。
+- **变更文件**：`src/decision/openrouter-protocol.ts`、
+  `src/decision/openrouter-model.ts`（推理 URL 切换）、
+  `tests/unit/decision-openrouter.test.ts`（34 条）、
+  `docs/plan/decision-openrouter.md`、
+  `docs/plan/decision-l0.md`（§7 一处）、本记录。
+- **协议**：请求建模 `model`/`state`/`questions` 对象（单请求
+  覆盖 5/5/3 候选，中文模板冻结在代码与 golden）；预检按真实
+  `data.id`/`architecture`/`endpoints[].model_id`/`provider_name`
+  与 pricing 可选 `request`/`discount` 收紧；响应先查 `usage.cost`
+  （费用异常第一锁停），快照规则基名/`-YYYYMMDD`、provider
+  严格校验、`answers` 新尔概率，阈值/弃权映射不变。
+- **版本**：`or-proto-v1 → or-proto-v2`，规则 `r1 → r2`；版本串
+  用固定 provider 与去 `:free` 基名，不依赖快照后缀。
+- **红绿**：新测试对旧实现 0 通过（红）；新实现对新测试 34/34
+  （绿）；`decision-*` 全量与 `npm test` 见本轮门禁小节。
+- **额度预检**：维持既有 `/key` 字段读取与门槛（`used`），
+  本次无未证矛盾，未重构。
+
 ## 交付小节
 
 - 本地分支 `feat/decision-openrouter-model`，基线 `a9f0183`；
-  代码提交 `2545215` + 返工提交 `022a361`（本补记提交收尾，
-  不推送）。验证后已删除本级 `node_modules` 并确认不存在；
-  `package.json` 与 `package-lock.json` 无差异。PR #8 分支未改动。
-- 待主会话处理：独立代码评审、draft 堆叠 PR（base 先为
+  代码提交 `2545215`（初版）+ `022a361`（返工）+ 本轮协议修正
+  提交（见 HEAD）；不推送。验证后已删除本级 `node_modules`
+  并确认不存在；`package.json` 与 `package-lock.json` 无差异。
+  PR #8、PR #9 分支未改动。
+- 待主会话处理：独立重新评审、draft 堆叠 PR（base 先为
   `feat/decision-l0-offline-observer`）、真实免费模型烟测授权。
   任务 §11 边界：PR #8 合并后 rebase 到 main、重跑门禁、改 base。

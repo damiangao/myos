@@ -181,7 +181,8 @@ node scripts/decision-replay.ts \
 回放的 `--model` 除缺省/`fake` 外还接受显式
 `openrouter:perplexity/pplx-decider-v1.3:free`（唯一允许模型），
 以及可选 `--max-requests 20`（整数 1..100）。显式选择时才读凭据、
-跑额度/定价预检并发推理；其余路径与 §3 一致，零行为变化。
+跑额度/端点预检并发推理（`POST /api/v1/decisions`，`or-proto-v2`
+协议，`r2` 规则）；其余路径与 §3 一致，零行为变化。
 冻结协议、预算、锁停、版本与失败边界见
 `docs/plan/decision-openrouter.md`，离线证据见
 `loops/0247-decision-openrouter/notes.md`。回放核心、结构校验与

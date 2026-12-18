@@ -1,8 +1,9 @@
-// OpenRouter free-model adapter: offline protocol and wiring tests.
+// OpenRouter free-model adapter: offline Decisions protocol and wiring tests.
 //
 // Every case uses an injected fetch, a fake credential reader, a fake clock
-// and a fake sleep. No test reaches a real endpoint: the fake fetch asserts
-// the fixed https://openrouter.ai host and rejects anything else.
+// and a fake sleep. No test reaches a real endpoint: the fake fixture keeps
+// the real `data` wrapper and the fake fetch asserts the fixed
+// https://openrouter.ai host.
 import { test } from 'node:test';
 import assert from 'node:assert';
 import { mkdtempSync } from 'node:fs';
@@ -29,6 +30,7 @@ import {
   parseOpenRouterQuota,
   isOpenRouterZeroPrice,
   buildOpenRouterVersion,
+  isCanonicalOpenRouterResponseModel,
 } from '../../src/decision/openrouter-protocol.ts';
 import {
   OpenRouterHttpBudget,
@@ -44,11 +46,13 @@ import type { TurnSummary, WindowSummary } from '../../src/decision/types.ts';
 import { ev, makeSnapshot, readDecisions, resetSeq, TEST_RUN } from './decision-helpers.ts';
 
 const ALLOWED = 'perplexity/pplx-decider-v1.3:free';
+const BASE_MODEL = 'perplexity/pplx-decider-v1.3';
+const SNAPSHOT_MODEL = `${BASE_MODEL}-20261112`;
 const PROVIDER = 'Perplexity';
 const FAKE_KEY = 'fake-openrouter-key-for-tests';
 const KEY_URL = `${OPENROUTER_API_BASE}/api/v1/key`;
 const ENDPOINTS_URL = `${OPENROUTER_API_BASE}/api/v1/models/perplexity/pplx-decider-v1.3:free/endpoints`;
-const INFERENCE_URL = `${OPENROUTER_API_BASE}/api/v1/chat/completions`;
+const INFERENCE_URL = `${OPENROUTER_API_BASE}/api/v1/decisions`;
 
 /** Minimal TurnSummary: the adapter only serializes it into state. */
 function turnSummary(overrides: Partial<TurnSummary> = {}): TurnSummary {
@@ -110,7 +114,7 @@ function fakeFetch(handlers: ((call: FetchCall, index: number) => Promise<OpenRo
     const idx = calls.length - 1;
     const handler = handlers[idx];
     if (!handler) throw new Error(`unexpected fetch #${idx + 1}: ${url}`);
-    return handler(calls[idx]!, idx) as unknown as ReturnType<OpenRouterFetch>;
+    return handler(calls[idx]!, idx);
   };
   return { fetchImpl, calls };
 }
@@ -119,18 +123,25 @@ const jsonResponse = (payload: unknown, status = 200) => async () => new Respons
 
 const quotaPayload = (data: Record<string, unknown>) => ({ data });
 
+/** Raw endpoints HTTP fixture with the real `data` wrapper (never unwrapped). */
 const endpointsPayload = (overrides: Record<string, unknown> = {}) => ({
   data: {
-    model: ALLOWED,
-    endpoints: [{ provider_name: PROVIDER, pricing: { prompt: '0', completion: '0', request: '0' } }],
+    id: ALLOWED,
+    architecture: { output_modalities: ['decisions'] },
+    endpoints: [{ provider_name: PROVIDER, model_id: ALLOWED, pricing: { prompt: '0', completion: '0', discount: 0 } }],
     ...overrides,
   },
 });
 
-const inferencePayload = (questions: { value: string; probability?: unknown }[], overrides: Record<string, unknown> = {}) => ({
-  model: ALLOWED,
+/** One answers entry per candidate value from a probability map. */
+const answersOf = (values: readonly string[], probabilities: Record<string, unknown>) =>
+  Object.fromEntries(values.map((v) => [v, { type: 'noul', noul: probabilities[v], confidence: 0.8 }]));
+
+/** Decisions success payload: answers map, base-or-snapshot model, pinned provider, cost 0. */
+const inferencePayload = (answers: Record<string, unknown>, overrides: Record<string, unknown> = {}) => ({
+  model: SNAPSHOT_MODEL,
   provider: PROVIDER,
-  questions,
+  answers,
   usage: { cost: 0 },
   ...overrides,
 });
@@ -191,9 +202,12 @@ const decideTurn = (model: OpenRouterDecisionModel, overrides: Partial<TurnSumma
     signal: new AbortController().signal,
   });
 
+/** Default success answers selecting the first turn-outcome value. */
+const okAnswers = (values: readonly string[] = valuesFor('turn-outcome')) =>
+  answersOf(values, Object.fromEntries(values.map((v, i) => [v, i === 0 ? 0.9 : 0.01])));
+
 /** A wired adapter with both prechecks served; returns calls + model. */
-async function wiredModel(inferencePayloads: unknown[] = [okOutcome()], maxRequests?: number) {
-  const okQuestions = valuesFor('turn-outcome').map((v, i) => ({ value: v, probability: i === 0 ? 0.9 : 0.01 }));
+async function wiredModel(inferencePayloads: unknown[] = [inferencePayload(okAnswers())], maxRequests?: number) {
   const { fetchImpl, calls } = fakeFetch([
     jsonResponse(quotaPayload({ remaining: 500 })),
     jsonResponse(endpointsPayload()),
@@ -201,12 +215,8 @@ async function wiredModel(inferencePayloads: unknown[] = [okOutcome()], maxReque
   ]);
   const clock = fakeClock();
   const model = await makeModel({ fetchImpl, clock, ...(maxRequests !== undefined ? { maxRequests } : {}) });
-  return { model, calls, clock, okQuestions };
+  return { model, calls, clock };
 }
-
-/** Default success payload selecting the first turn-outcome value. */
-const okOutcome = (questions?: { value: string; probability: unknown }[]) =>
-  inferencePayload(questions ?? valuesFor('turn-outcome').map((v, i) => ({ value: v, probability: i === 0 ? 0.9 : 0.01 })));
 
 // --- Frozen protocol: constants, allow-list, request shape -------------------
 
@@ -216,6 +226,8 @@ test('frozen protocol: exactly one allowed model, fixed host, documented bounds'
   assert.equal(isAllowedOpenRouterModel('perplexity/pplx-decider-v1.3:free '), false);
   assert.equal(isAllowedOpenRouterModel('paid/model'), false);
   assert.equal(OPENROUTER_API_BASE, 'https://openrouter.ai');
+  assert.equal(OPENROUTER_ADAPTER_PROTOCOL_VERSION, 'or-proto-v2');
+  assert.equal(OPENROUTER_RULE_VERSION, 'r2');
   assert.equal(OPENROUTER_THRESHOLD, 0.5);
   assert.equal(OPENROUTER_MIN_SPACING_MS, 3200);
   assert.equal(OPENROUTER_MIN_TIMEOUT_MS, 10000);
@@ -228,21 +240,154 @@ test('frozen protocol: exactly one allowed model, fixed host, documented bounds'
   assert.equal(openRouterEndpointsPath(ALLOWED), '/api/v1/models/perplexity/pplx-decider-v1.3:free/endpoints');
 });
 
-test('request shape: exactly model/state/questions, one question per allowed value, redacted capped state', () => {
+test('request shape: exactly model/state/questions object, one frozen noul question per candidate, golden frozen', () => {
   for (const judgment of ['turn-outcome', 'completion-evidence', 'progress-stagnation'] as const) {
     const questions = buildOpenRouterQuestions(judgment);
-    assert.deepEqual(questions.map((q) => q.value), [...valuesFor(judgment)], `${judgment}: one frozen question per allowed value, in order`);
+    assert.deepEqual(Object.keys(questions), [...valuesFor(judgment)], `${judgment}: one question per candidate, in order`);
+    for (const [key, q] of Object.entries(questions)) {
+      assert.match(key, /^[a-z][a-z0-9-]*$/, `${key}: question key matches the safe shape`);
+      assert.equal(q.type, 'noul');
+      assert.ok(q.instructions.length > 0 && q.criteria.true.length > 0 && q.criteria.false.length > 0, `${key}: instructions and both criteria are frozen`);
+    }
   }
+  // Complete golden: the frozen Chinese text is fixed in code and here.
+  assert.deepEqual(buildOpenRouterQuestions('turn-outcome'), {
+    completed: {
+      type: 'noul',
+      instructions: '判断该轮是否完成：轮次终端为成功、答案非空，并且有与任务动作匹配的工具结果证据；执行类任务不得只靠自述完成。',
+      criteria: {
+        true: '轮次终端成功，答案非空，且每类任务动作都有匹配的工具证据。',
+        false: '终端非成功、答案为空，或任一任务动作缺少匹配证据。',
+      },
+    },
+    'partially-completed': {
+      type: 'noul',
+      instructions: '判断该轮是否部分完成：已给出答复但存在未完成部分，例如工具失败或仅部分动作有证据。',
+      criteria: {
+        true: '已给出答案，但存在工具失败或部分动作缺少证据。',
+        false: '全部动作均有证据（完成），或未形成答案（未完成或失败）。',
+      },
+    },
+    blocked: {
+      type: 'noul',
+      instructions: '判断该轮是否中断阻塞：轮次以超时或用户中断等阻塞原因终止。',
+      criteria: {
+        true: '轮次终止原因为 timeout 或 aborted_by_user 等中断原因。',
+        false: '轮次未以中断原因终止。',
+      },
+    },
+    failed: {
+      type: 'noul',
+      instructions: '判断该轮是否失败：轮次终端为失败且原因不是中断类。',
+      criteria: {
+        true: '轮次终端为 node.failed 且原因不是中断类。',
+        false: '轮次终端为成功，或以中断原因阻塞。',
+      },
+    },
+    unknown: {
+      type: 'noul',
+      instructions: '判断该轮证据是否不足：缺输入、缺终端、答案空或不可读、轮次归属不明确时无法判定。',
+      criteria: {
+        true: '缺输入、缺终端、答案为空或不可读，或轮次归属不明确。',
+        false: '输入、终端与答案齐全且归属明确。',
+      },
+    },
+  });
+  assert.deepEqual(buildOpenRouterQuestions('completion-evidence'), {
+    supported: {
+      type: 'noul',
+      instructions: '核对答案的完成声明是否被证据支持：声明的每类动作都须有匹配证据。',
+      criteria: {
+        true: '答案有完成声明，且声明的每类动作都有匹配证据。',
+        false: '答案无声明，或声明的任一类动作缺少匹配证据。',
+      },
+    },
+    'insufficient-evidence': {
+      type: 'noul',
+      instructions: '判断完成声明是否证据不足：答案口头宣称完成但缺少匹配证据。',
+      criteria: {
+        true: '答案有完成声明，但至少一类动作缺少匹配证据。',
+        false: '声明被证据支持，或答案不存在完成声明。',
+      },
+    },
+    contradicted: {
+      type: 'noul',
+      instructions: '判断完成声明是否被结果矛盾：有完成声明但终端失败或工具结果失败。',
+      criteria: {
+        true: '答案有完成声明，且终端失败或存在工具失败。',
+        false: '答案无完成声明，或结果没有失败。',
+      },
+    },
+    'not-applicable': {
+      type: 'noul',
+      instructions: '判断答案是否未做完成声明：答案不含完成类表述时无需核对。',
+      criteria: {
+        true: '答案不含任何完成声明。',
+        false: '答案含有完成声明。',
+      },
+    },
+    unknown: {
+      type: 'noul',
+      instructions: '判断证据是否不足：缺输入、无答案或无终端、归属不明确时无法核对声明。',
+      criteria: {
+        true: '缺输入、无答案或无终端，或轮次归属不明确。',
+        false: '输入、答案与终端齐全且归属明确。',
+      },
+    },
+  });
+  assert.deepEqual(buildOpenRouterQuestions('progress-stagnation'), {
+    progress: {
+      type: 'noul',
+      instructions: '判断窗口是否在进展：末轮须经证据核验为完成（成功终端、输入、非空答案、无工具失败、归属 ok、任务动作证据匹配）。',
+      criteria: {
+        true: '末轮经证据核验为完成。',
+        false: '末轮未通过完成核验。',
+      },
+    },
+    stagnated: {
+      type: 'noul',
+      instructions: '判断窗口是否停滞：末两轮失败签名相同，且窗口内没有成功工具结果和完成轮。',
+      criteria: {
+        true: '末两轮失败签名相同，且窗口内零成功工具结果、无完成轮。',
+        false: '末两轮失败签名不同，或窗口内有成功工具或完成轮。',
+      },
+    },
+    unknown: {
+      type: 'noul',
+      instructions: '判断窗口证据是否不足：可读轮次少于 2 个或窗口含不可读轮次时无法判定。',
+      criteria: {
+        true: '可读轮次少于 2 个，或窗口内含不可读轮次。',
+        false: '同任务窗口内至少有 2 个可读轮次。',
+      },
+    },
+  });
+});
+
+test('request shape: exact top-level keys, decisions envelope, redacted capped state, no unconfirmed fields', () => {
   const secret = 'sk-proj-FAKE-SECRET-VALUE-123';
   const request = buildOpenRouterRequest(ALLOWED, 'turn-outcome', turnSummary({ inputPreview: `key ${secret}` }));
-  assert.deepEqual(Object.keys(request), ['model', 'state', 'questions'], 'no unconfirmed request fields');
+  assert.deepEqual(Object.keys(request), ['model', 'state', 'questions'], 'no messages, choices, array questions, or unconfirmed fields');
   assert.equal(request.model, ALLOWED);
-  assert.equal(typeof request.state, 'string');
+  assert.equal(typeof request.questions, 'object');
+  assert.ok(!Array.isArray(request.questions), 'questions is an object, never an array');
   assert.ok(!request.state.includes('FAKE-SECRET'), 'state never carries the raw secret');
   assert.ok(request.state.length <= 500, 'state is length-capped');
   const windowRequest = buildOpenRouterRequest(ALLOWED, 'progress-stagnation', windowSummary());
   assert.deepEqual(Object.keys(windowRequest), ['model', 'state', 'questions']);
   assert.ok(!windowRequest.state.includes(FAKE_KEY));
+});
+
+test('canonical response model rule: base only, or base plus an exact 8-digit date snapshot', () => {
+  assert.equal(isCanonicalOpenRouterResponseModel(BASE_MODEL, ALLOWED), true);
+  assert.equal(isCanonicalOpenRouterResponseModel(SNAPSHOT_MODEL, ALLOWED), true);
+  assert.equal(isCanonicalOpenRouterResponseModel(`${BASE_MODEL}-00000000`, ALLOWED), true);
+  assert.equal(isCanonicalOpenRouterResponseModel(ALLOWED, ALLOWED), false, 'the :free request id is not a canonical response model');
+  assert.equal(isCanonicalOpenRouterResponseModel(`${BASE_MODEL}-2026111`, ALLOWED), false, '7 digits is not a snapshot');
+  assert.equal(isCanonicalOpenRouterResponseModel(`${BASE_MODEL}-202611123`, ALLOWED), false, '9 digits is not a snapshot');
+  assert.equal(isCanonicalOpenRouterResponseModel(`${BASE_MODEL}-latest`, ALLOWED), false, 'non-date suffix is guessed scope');
+  assert.equal(isCanonicalOpenRouterResponseModel('other/model', ALLOWED), false);
+  assert.equal(isCanonicalOpenRouterResponseModel(42, ALLOWED), false);
+  assert.equal(isCanonicalOpenRouterResponseModel(undefined, ALLOWED), false, 'model is required');
 });
 
 test('quota parsing: remaining, free_model_daily_requests, limit-used; present-but-invalid never falls back', () => {
@@ -263,16 +408,22 @@ test('quota parsing: remaining, free_model_daily_requests, limit-used; present-b
   assert.equal(parseOpenRouterQuota({ free_model_daily_requests: -1, limit: 100, used: 20 }), null, 'a present-but-invalid free_model_daily_requests never falls back');
 });
 
-test('zero-price check: only explicable zeros pass (missing, nonzero, unknown fail)', () => {
-  assert.equal(isOpenRouterZeroPrice({ prompt: '0', completion: '0', request: '0' }), true);
+test('zero-price check: public fees must be explicable zeros; unknown fee keys always fail', () => {
+  assert.equal(isOpenRouterZeroPrice({ prompt: '0', completion: '0', discount: 0 }), true, 'request defaults to zero');
+  assert.equal(isOpenRouterZeroPrice({ prompt: '0', completion: '0' }), true);
   assert.equal(isOpenRouterZeroPrice({ prompt: '0.0', completion: '0.00', request: 0 }), true);
-  assert.equal(isOpenRouterZeroPrice({ prompt: '0', completion: '0' }), false, 'missing request fee fails');
-  assert.equal(isOpenRouterZeroPrice({ prompt: '0', completion: '0', request: '0', image: '0' }), false, 'an unknown extra fee key is rejected conservatively');
-  assert.equal(isOpenRouterZeroPrice({ prompt: '0.0001', completion: '0', request: '0' }), false);
-  assert.equal(isOpenRouterZeroPrice({ prompt: '0', completion: 0.5, request: '0' }), false);
-  assert.equal(isOpenRouterZeroPrice({ prompt: null, completion: '0', request: '0' }), false);
-  assert.equal(isOpenRouterZeroPrice({ prompt: 'free', completion: '0', request: '0' }), false);
-  assert.equal(isOpenRouterZeroPrice({ prompt: '', completion: '0', request: '0' }), false, 'empty string is not an explicable zero');
+  assert.equal(isOpenRouterZeroPrice({ prompt: '0', completion: '0', request: '0', discount: '0' }), true);
+  assert.equal(isOpenRouterZeroPrice({ completion: '0', discount: 0 }), false, 'missing prompt fee fails');
+  assert.equal(isOpenRouterZeroPrice({ prompt: '0', discount: 0 }), false, 'missing completion fee fails');
+  assert.equal(isOpenRouterZeroPrice({ prompt: '0.0001', completion: '0' }), false);
+  assert.equal(isOpenRouterZeroPrice({ prompt: '0', completion: 0.5 }), false);
+  assert.equal(isOpenRouterZeroPrice({ prompt: '0', completion: '0', request: '0.01' }), false, 'a nonzero request fee fails');
+  assert.equal(isOpenRouterZeroPrice({ prompt: '0', completion: '0', discount: 1 }), false, 'a nonzero discount fails');
+  assert.equal(isOpenRouterZeroPrice({ prompt: '0', completion: '0', image: '0' }), false, 'an unknown fee key fails even at zero');
+  assert.equal(isOpenRouterZeroPrice({ prompt: '0', completion: '0', request: '0', image: '0' }), false);
+  assert.equal(isOpenRouterZeroPrice({ prompt: null, completion: '0' }), false);
+  assert.equal(isOpenRouterZeroPrice({ prompt: 'free', completion: '0' }), false);
+  assert.equal(isOpenRouterZeroPrice({ prompt: '', completion: '0' }), false, 'empty string is not an explicable zero');
   assert.equal(isOpenRouterZeroPrice(null), false);
   assert.equal(isOpenRouterZeroPrice('0'), false);
 });
@@ -321,7 +472,7 @@ test('factory: key precheck gates quota before the endpoints precheck and any in
   assert.equal(calls[0]?.redirect, 'manual');
   assert.equal(calls[0]?.headers.Authorization, `Bearer ${FAKE_KEY}`);
 
-  const { fetchImpl: fetch43, calls: calls43 } = fakeFetch([jsonResponse(quotaPayload({ remaining: 43 })), jsonResponse(endpointsPayload()), jsonResponse(inferencePayload(valuesFor('turn-outcome').map((v, i) => ({ value: v, probability: i === 0 ? 0.9 : 0.01 }))))]);
+  const { fetchImpl: fetch43, calls: calls43 } = fakeFetch([jsonResponse(quotaPayload({ remaining: 43 })), jsonResponse(endpointsPayload()), jsonResponse(inferencePayload(okAnswers()))]);
   const model43 = await makeModel({ fetchImpl: fetch43 });
   assert.ok(model43.version.includes(OPENROUTER_ADAPTER_PROTOCOL_VERSION));
   await decideTurn(model43);
@@ -366,14 +517,29 @@ test('factory: non-2xx key precheck fails closed without leaking the response bo
   assert.equal(calls.length, 1, 'no inference after an auth failure');
 });
 
-test('factory: endpoints precheck requires the exact model, exactly one endpoint, pinned provider, zero prices', async () => {
+test('factory: endpoints precheck (raw data wrapper) requires decisions, exact model, one endpoint, pinned provider, zero prices', async () => {
+  // The default fixture keeps the real `data` wrapper and is accepted.
+  const ok = fakeFetch([jsonResponse(quotaPayload({ remaining: 500 })), jsonResponse(endpointsPayload()), jsonResponse(inferencePayload(okAnswers()))]);
+  const okModel = await makeModel({ fetchImpl: ok.fetchImpl });
+  await decideTurn(okModel);
+  assert.equal(ok.calls.length, 3);
+  assert.equal(ok.calls[1]?.url, ENDPOINTS_URL);
+
   const rejects: Record<string, Record<string, unknown>> = {
-    'wrong model': endpointsPayload({ model: 'other/model:free' }),
-    'zero endpoints': { data: { model: ALLOWED, endpoints: [] } },
-    'two endpoints': { data: { model: ALLOWED, endpoints: [{ provider_name: PROVIDER, pricing: { prompt: '0', completion: '0', request: '0' } }, { provider_name: 'Other', pricing: { prompt: '0', completion: '0', request: '0' } }] } },
-    'nonzero input price': endpointsPayload({ endpoints: [{ provider_name: PROVIDER, pricing: { prompt: '0.01', completion: '0', request: '0' } }] }),
-    'missing output price': endpointsPayload({ endpoints: [{ provider_name: PROVIDER, pricing: { prompt: '0', request: '0' } }] }),
-    'missing provider': endpointsPayload({ endpoints: [{ pricing: { prompt: '0', completion: '0', request: '0' } }] }),
+    'wrong id': endpointsPayload({ id: 'other/model:free' }),
+    'missing id': { data: { architecture: { output_modalities: ['decisions'] }, endpoints: [{ provider_name: PROVIDER, model_id: ALLOWED, pricing: { prompt: '0', completion: '0' } }] } },
+    'no decisions modality': endpointsPayload({ architecture: { output_modalities: ['text', 'image-output'] } }),
+    'missing architecture': { data: { id: ALLOWED, endpoints: [{ provider_name: PROVIDER, model_id: ALLOWED, pricing: { prompt: '0', completion: '0' } }] } },
+    'zero endpoints': { data: { id: ALLOWED, architecture: { output_modalities: ['decisions'] }, endpoints: [] } },
+    'two endpoints': { data: { id: ALLOWED, architecture: { output_modalities: ['decisions'] }, endpoints: [{ provider_name: PROVIDER, model_id: ALLOWED, pricing: { prompt: '0', completion: '0' } }, { provider_name: 'Other', model_id: ALLOWED, pricing: { prompt: '0', completion: '0' } }] } },
+    'model_id mismatch': endpointsPayload({ endpoints: [{ provider_name: PROVIDER, model_id: 'other/model', pricing: { prompt: '0', completion: '0', discount: 0 } }] }),
+    'missing prompt price': endpointsPayload({ endpoints: [{ provider_name: PROVIDER, model_id: ALLOWED, pricing: { completion: '0', discount: 0 } }] }),
+    'missing completion price': endpointsPayload({ endpoints: [{ provider_name: PROVIDER, model_id: ALLOWED, pricing: { prompt: '0', discount: 0 } }] }),
+    'nonzero input price': endpointsPayload({ endpoints: [{ provider_name: PROVIDER, model_id: ALLOWED, pricing: { prompt: '0.01', completion: '0', discount: 0 } }] }),
+    'nonzero request price': endpointsPayload({ endpoints: [{ provider_name: PROVIDER, model_id: ALLOWED, pricing: { prompt: '0', completion: '0', request: '0.01' } }] }),
+    'nonzero discount': endpointsPayload({ endpoints: [{ provider_name: PROVIDER, model_id: ALLOWED, pricing: { prompt: '0', completion: '0', discount: 1 } }] }),
+    'unknown fee key': endpointsPayload({ endpoints: [{ provider_name: PROVIDER, model_id: ALLOWED, pricing: { prompt: '0', completion: '0', image: '0' } }] }),
+    'missing provider': endpointsPayload({ endpoints: [{ model_id: ALLOWED, pricing: { prompt: '0', completion: '0', discount: 0 } }] }),
   };
   for (const [name, payload] of Object.entries(rejects)) {
     const { fetchImpl, calls } = fakeFetch([jsonResponse(quotaPayload({ remaining: 500 })), jsonResponse(payload)]);
@@ -385,7 +551,7 @@ test('factory: endpoints precheck requires the exact model, exactly one endpoint
 
 // --- decide(): mapping, lockouts, spacing, budgets ---------------------------
 
-test('decide: unique threshold selects, reason is templated locally, refs stay empty', async () => {
+test('decide: unique threshold selects via answers map, reason is templated locally, refs stay empty', async () => {
   const { model, calls } = await wiredModel();
   const out = await decideTurn(model);
   assert.equal(out.value, 'completed');
@@ -396,25 +562,43 @@ test('decide: unique threshold selects, reason is templated locally, refs stay e
   assert.equal(calls[2]?.method, 'POST');
   assert.equal(calls[2]?.redirect, 'manual');
   assert.equal(calls[2]?.headers.Authorization, `Bearer ${FAKE_KEY}`);
-  const body = JSON.parse(calls[2]?.body ?? '{}') as { model: string; questions: unknown[]; usage?: unknown };
-  assert.deepEqual(Object.keys(body).sort(), ['model', 'questions', 'state']);
+  const body = JSON.parse(calls[2]?.body ?? '{}') as { model: string; state: string; questions: Record<string, { type: string; instructions: string; criteria: { true: string; false: string } }>; messages?: unknown; choices?: unknown };
+  assert.deepEqual(Object.keys(body).sort(), ['model', 'questions', 'state'], 'body carries only the decisions fields');
   assert.equal(body.model, ALLOWED);
-  assert.equal(body.questions.length, valuesFor('turn-outcome').length);
+  assert.deepEqual(Object.keys(body.questions), [...valuesFor('turn-outcome')]);
+  for (const q of Object.values(body.questions)) {
+    assert.equal(q.type, 'noul');
+    assert.ok(q.instructions.length > 0 && q.criteria.true.length > 0 && q.criteria.false.length > 0);
+  }
+  assert.equal(body.messages, undefined);
+  assert.equal(body.choices, undefined);
+});
+
+test('decide: base model and snapshot model accepted; provider must match the pinned value', async () => {
+  for (const modelName of [BASE_MODEL, SNAPSHOT_MODEL]) {
+    const { model } = await wiredModel([inferencePayload(okAnswers(), { model: modelName })]);
+    assert.equal((await decideTurn(model)).value, 'completed', `${modelName} is a canonical response model`);
+  }
+  // Optional id is ignored, not required.
+  const { model } = await wiredModel([inferencePayload(okAnswers(), { id: 'decision-123' })]);
+  assert.equal((await decideTurn(model)).value, 'completed');
 });
 
 test('decide: explicit unknown is recorded as a selection, abstention is marked abstain', async () => {
-  const explicit = await wiredModel([inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v, probability: v === 'unknown' ? 0.8 : 0.1 })))]);
+  const probabilities = (unknownP: number, rest: number) => Object.fromEntries(valuesFor('turn-outcome').map((v) => [v, v === 'unknown' ? unknownP : rest]));
+  const explicit = await wiredModel([inferencePayload(answersOf(valuesFor('turn-outcome'), probabilities(0.8, 0.1)))]);
   const explicitOut = await decideTurn(explicit.model);
   assert.equal(explicitOut.value, 'unknown');
   assert.match(explicitOut.reason, /explicit-unknown/);
   assert.doesNotMatch(explicitOut.reason, /abstain/);
 
-  const none = await wiredModel([inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v, probability: 0.2 })))]);
+  const none = await wiredModel([inferencePayload(answersOf(valuesFor('turn-outcome'), probabilities(0.2, 0.2)))]);
   const noneOut = await decideTurn(none.model);
   assert.equal(noneOut.value, 'unknown');
   assert.match(noneOut.reason, /abstain/);
 
-  const multiple = await wiredModel([inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v, probability: v === 'completed' || v === 'failed' ? 0.6 : 0.1 })))]);
+  const multipleAnswers = answersOf(valuesFor('turn-outcome'), Object.fromEntries(valuesFor('turn-outcome').map((v) => [v, v === 'completed' || v === 'failed' ? 0.6 : 0.1])));
+  const multiple = await wiredModel([inferencePayload(multipleAnswers)]);
   const multipleOut = await decideTurn(multiple.model);
   assert.equal(multipleOut.value, 'unknown');
   assert.match(multipleOut.reason, /abstain/);
@@ -422,14 +606,16 @@ test('decide: explicit unknown is recorded as a selection, abstention is marked 
 });
 
 test('decide: window judgments request stagnation values from window summaries', async () => {
-  const questions = valuesFor('progress-stagnation').map((v, i) => ({ value: v, probability: i === 2 ? 0.7 : 0.05 }));
+  const values = valuesFor('progress-stagnation');
+  const answers = answersOf(values, Object.fromEntries(values.map((v, i) => [v, i === 2 ? 0.7 : 0.05])));
   const { fetchImpl, calls } = fakeFetch([
     jsonResponse(quotaPayload({ remaining: 500 })),
     jsonResponse(endpointsPayload()),
     async (call) => {
-      const body = JSON.parse(call.body ?? '{}') as { questions: { value: string }[] };
-      assert.deepEqual(body.questions.map((q) => q.value), ['progress', 'stagnated', 'unknown']);
-      return new Response(JSON.stringify(inferencePayload(questions)), { status: 200 });
+      const body = JSON.parse(call.body ?? '{}') as { questions: Record<string, { type: string }> };
+      assert.deepEqual(Object.keys(body.questions), ['progress', 'stagnated', 'unknown']);
+      assert.ok(Object.values(body.questions).every((q) => q.type === 'noul'));
+      return new Response(JSON.stringify(inferencePayload(answers)), { status: 200 });
     },
   ]);
   const model = await makeModel({ fetchImpl });
@@ -439,20 +625,27 @@ test('decide: window judgments request stagnation values from window summaries',
   assert.equal(calls.length, 3);
 });
 
-test('decide: model/provider mismatch, malformed questions and nonzero cost lock out all later calls', async () => {
+test('decide: model/provider/cost/answers violations lock out all later calls', async () => {
   const badResponses: [string, Record<string, unknown>][] = [
-    ['model mismatch', inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v, probability: 0.1 })), { model: 'other/model' })],
-    ['provider mismatch', inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v, probability: 0.1 })), { provider: 'Other' })],
-    ['cost nonzero', inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v, probability: 0.1 })), { usage: { cost: 0.001 } })],
-    ['cost missing', inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v, probability: 0.1 })), { usage: {} })],
-    ['cost as string', inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v, probability: 0.1 })), { usage: { cost: '0' } })],
-    ['missing question', inferencePayload([{ value: 'completed', probability: 0.9 }])],
-    ['duplicate value', inferencePayload(valuesFor('turn-outcome').map((v, i) => ({ value: i < 2 ? 'completed' : v, probability: 0.1 })))],
-    ['extra value', inferencePayload([...valuesFor('turn-outcome').map((v) => ({ value: v, probability: 0.1 })), { value: 'surprise', probability: 0.5 }])],
-    ['nonfinite probability', inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v, probability: Number.NaN })))],
-    ['out-of-bounds probability', inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v, probability: 1.5 })))],
-    ['probability wrong type', inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v, probability: 'high' })))],
-    ['probability missing', inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v })))],
+    ['model with non-date suffix', inferencePayload(okAnswers(), { model: `${BASE_MODEL}-latest` })],
+    ['model with 7-digit suffix', inferencePayload(okAnswers(), { model: `${BASE_MODEL}-2026111` })],
+    ['model is the :free request id', inferencePayload(okAnswers(), { model: ALLOWED })],
+    ['provider mismatch', inferencePayload(okAnswers(), { provider: 'Other' })],
+    ['provider missing', (() => { const p = inferencePayload(okAnswers()) as Record<string, unknown>; delete p.provider; return p; })()],
+    ['cost nonzero', inferencePayload(okAnswers(), { usage: { cost: 0.001 } })],
+    ['cost missing', inferencePayload(okAnswers(), { usage: {} })],
+    ['cost as string', inferencePayload(okAnswers(), { usage: { cost: '0' } })],
+    ['missing answer', inferencePayload({ completed: { type: 'noul', noul: 0.9 } })],
+    ['extra answer key', inferencePayload({ ...okAnswers(), surprise: { type: 'noul', noul: 0.5 } })],
+    ['refusal answer', inferencePayload({ ...okAnswers(), completed: { type: 'refusal' } })],
+    ['wrong answer type', inferencePayload({ ...okAnswers(), completed: { type: 'text', noul: 0.9 } })],
+    ['nonfinite probability', inferencePayload(answersOf(valuesFor('turn-outcome'), Object.fromEntries(valuesFor('turn-outcome').map((v) => [v, Number.NaN]))))],
+    ['out-of-bounds probability', inferencePayload(answersOf(valuesFor('turn-outcome'), Object.fromEntries(valuesFor('turn-outcome').map((v) => [v, 1.5]))))],
+    ['probability wrong type', inferencePayload(answersOf(valuesFor('turn-outcome'), Object.fromEntries(valuesFor('turn-outcome').map((v) => [v, 'high']))))],
+    ['probability missing', inferencePayload({ ...okAnswers(), completed: { type: 'noul', confidence: 0.8 } })],
+    ['answers as array (old shape)', inferencePayload(okAnswers(), { answers: valuesFor('turn-outcome').map((v) => ({ value: v, probability: 0.5 })) })],
+    ['old chat completions shape', { id: 'chatcmpl-1', model: SNAPSHOT_MODEL, choices: [{ message: { content: '{}' } }], usage: { cost: 0 } }],
+    ['old array questions shape', { model: SNAPSHOT_MODEL, provider: PROVIDER, questions: valuesFor('turn-outcome').map((v) => ({ value: v, probability: 0.5 })), usage: { cost: 0 } }],
   ];
   for (const [name, payload] of badResponses) {
     const { fetchImpl, calls } = fakeFetch([jsonResponse(quotaPayload({ remaining: 500 })), jsonResponse(endpointsPayload()), jsonResponse(payload)]);
@@ -462,6 +655,18 @@ test('decide: model/provider mismatch, malformed questions and nonzero cost lock
     await assert.rejects(() => decideTurn(model), /locked/, name);
     assert.equal(calls.length, afterFirst, `${name}: a locked adapter makes zero further fetches`);
   }
+});
+
+test('decide: usage.cost is checked first - a cost anomaly outranks other violations', async () => {
+  const badCostAndBadModel = inferencePayload(okAnswers(), { model: 'other/model', usage: { cost: 5 } });
+  const { fetchImpl, calls } = fakeFetch([jsonResponse(quotaPayload({ remaining: 500 })), jsonResponse(endpointsPayload()), jsonResponse(badCostAndBadModel)]);
+  const model = await makeModel({ fetchImpl });
+  const caught = await decideTurn(model).then(() => null, (e: unknown) => e);
+  if (!(caught instanceof Error)) throw caught ?? new Error('expected decide rejection');
+  assert.match(caught.message, /cost/, `the cost anomaly is reported, not a business error: ${caught.message}`);
+  const after = calls.length;
+  await assert.rejects(() => decideTurn(model), /locked/);
+  assert.equal(calls.length, after, 'cost anomaly locks all later network');
 });
 
 test('decide: non-2xx statuses and network failures lock out without leaking bodies or credentials', async () => {
@@ -515,7 +720,7 @@ test('decide: missing summary fails without any fetch', async () => {
 });
 
 test('decide: inferences are serial with at least 3.2s spacing (fake clock)', async () => {
-  const { model, clock } = await wiredModel([okOutcome(), okOutcome(), okOutcome()]);
+  const { model, clock } = await wiredModel([inferencePayload(okAnswers()), inferencePayload(okAnswers()), inferencePayload(okAnswers())]);
   await decideTurn(model);
   assert.deepEqual(clock.sleeps, [], 'the first inference does not wait');
   clock.advance(1000);
@@ -527,7 +732,7 @@ test('decide: inferences are serial with at least 3.2s spacing (fake clock)', as
 });
 
 test('decide: abort during spacing and mid-flight abort fail cleanly and lock out', async () => {
-  const { model, calls } = await wiredModel([okOutcome()]);
+  const { model, calls } = await wiredModel([inferencePayload(okAnswers())]);
   await decideTurn(model);
   const secondSignal = new AbortController();
   secondSignal.abort();
@@ -540,7 +745,7 @@ test('decide: abort during spacing and mid-flight abort fail cleanly and lock ou
   const hanging = fakeFetch([
     jsonResponse(quotaPayload({ remaining: 500 })),
     jsonResponse(endpointsPayload()),
-    async (_call, _index) => {
+    async () => {
       await new Promise<never>(() => {});
       throw new Error('unreachable');
     },
@@ -568,7 +773,7 @@ test('budget: maxRequests counts every inference attempt including failures; the
   assert.equal(budget.reserveHttp(), false, 'the 24th total request is refused');
   assert.equal(budget.reserveInference(), false, 'the 21st inference attempt is refused');
 
-  const { model, calls } = await wiredModel([okOutcome(), okOutcome(), okOutcome()], 2);
+  const { model, calls } = await wiredModel([inferencePayload(okAnswers()), inferencePayload(okAnswers()), inferencePayload(okAnswers())], 2);
   await decideTurn(model);
   await decideTurn(model);
   await assert.rejects(() => decideTurn(model), /budget|exhausted/);
@@ -621,15 +826,17 @@ test('postcheck: a failed postcheck locks out later inferences', async () => {
 
 // --- Version pinning, replay integration, dedupe ------------------------------
 
-test('version: pins protocol, rule version, provider and canonical model in a normalized-safe form', async () => {
+test('version: v2 protocol, r2 rules, base model (never a snapshot), pinned provider', async () => {
   const { model } = await wiredModel();
   assert.equal(model.version, buildOpenRouterVersion(PROVIDER, ALLOWED));
+  assert.equal(model.version, 'or-proto-v2.r2.Perplexity.perplexity-pplx-decider-v1.3');
   assert.ok(model.version.includes(OPENROUTER_ADAPTER_PROTOCOL_VERSION));
   assert.ok(model.version.includes(OPENROUTER_RULE_VERSION));
   assert.ok(/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(model.version));
   assert.ok(model.version.length <= 64);
   assert.notEqual(buildOpenRouterVersion('Other', ALLOWED), model.version, 'a different pinned provider changes the version');
-  assert.notEqual(buildOpenRouterVersion(PROVIDER, 'other/model'), model.version, 'a different canonical model changes the version');
+  // A pre-decisions-protocol record (v1/r1) must never dedupe against v2/r2.
+  assert.notEqual('or-proto-v1.r1.Perplexity.perplexity-pplx-decider-v1.3-free', model.version);
 });
 
 test('integration: a timeout while reading the response body locks the next judgment with zero new fetches', async () => {
@@ -669,8 +876,11 @@ test('integration: adapter drives replay with pinned version and replays dedupe 
     ev('node.succeeded', { output: 'patched it, done' }, { node_id: 'turn-1' }),
   ];
   const { root, out } = makeSnapshot(events);
-  const respond = (judgment: 'turn-outcome' | 'completion-evidence', value: string) => inferencePayload(valuesFor(judgment).map((v) => ({ value: v, probability: v === value ? 0.9 : 0.01 })));
-  const stagnation = inferencePayload(valuesFor('progress-stagnation').map((v) => ({ value: v, probability: v === 'unknown' ? 0.9 : 0.01 })));
+  const respond = (judgment: 'turn-outcome' | 'completion-evidence', value: string) => {
+    const values = valuesFor(judgment);
+    return inferencePayload(answersOf(values, Object.fromEntries(values.map((v) => [v, v === value ? 0.9 : 0.01]))));
+  };
+  const stagnation = inferencePayload(answersOf(valuesFor('progress-stagnation'), { progress: 0.01, stagnated: 0.01, unknown: 0.9 }));
   const { fetchImpl, calls } = fakeFetch([
     jsonResponse(quotaPayload({ remaining: 500 })),
     jsonResponse(endpointsPayload()),

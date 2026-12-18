@@ -39,7 +39,7 @@ import {
 import type { DecideInput, DecideOutput, DecisionModel } from './model.ts';
 
 export const OPENROUTER_KEY_URL = `${OPENROUTER_API_BASE}/api/v1/key`;
-export const OPENROUTER_INFERENCE_URL = `${OPENROUTER_API_BASE}/api/v1/chat/completions`;
+export const OPENROUTER_INFERENCE_URL = `${OPENROUTER_API_BASE}/api/v1/decisions`;
 export const OPENROUTER_MODEL_NAME = 'openrouter-decision';
 
 export function openRouterEndpointsUrl(modelId: string): string {
