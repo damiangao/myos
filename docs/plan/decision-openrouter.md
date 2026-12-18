@@ -18,10 +18,12 @@ node scripts/decision-replay.ts \
 - `--model openrouter:<id>`：仅当 `<id>` 精确等于
   `perplexity/pplx-decider-v1.3:free`（唯一允许模型）时启用；
   其余值在读凭据与任何网络之前报用法错误（exit 2）。
-- `--max-requests`（默认 20，整数 1..100）：只对 OpenRouter 生效，
-  计所有推理尝试（含失败）；范围外在联网前拒绝。
+- `--max-requests`（默认 20，整数 1..100）：仅影响 OpenRouter 行为，
+  计所有推理尝试（含失败）；提供时一律校验范围（范围外在联网前
+  拒绝），fake 路径不使用其值。
 - OpenRouter 模式下 `--timeout-ms` 必须 ≥ 10000ms；过低会把限速等待
-  误判为网络超时。fake 路径的 `--timeout-ms` 保持原有行为。
+  误判为网络超时。fake 路径的 `--timeout-ms` 保持原有行为。该超时
+  只约束回放内的推理调用，预检与后检 GET 自身不设截止时间。
 - 结构性默认关闭：生产代码仍不 import 观察器；适配器模块只在显式
   选择时被调用，导入本身不读凭据、不发请求。
 
@@ -37,17 +39,19 @@ node scripts/decision-replay.ts \
 | 推理 | `POST /api/v1/chat/completions` |
 | 可选后检（单次，不自动触发） | `GET /api/v1/key` |
 
-预检 1 读取 `data.remaining`（合法非负整数则直接采用）；缺失时依次
-尝试 `data.free_model_daily_requests`，再尝试 `data.limit - data.usage`
-（两者均为合法非负整数且 `limit >= usage`）。其余形状不可信，
+预检 1 读取剩余量，顺序固定：`data.remaining` →
+`data.free_model_daily_requests` → `data.limit - data.used`
+（`limit` 与 `used` 均为合法非负整数且 `limit >= used`）。
+字段一旦存在但非法即视为不可信，不回退到后续字段；其余形状
 推理前失败关闭。剩余量必须 ≥ 本次计划总 HTTP 上限 + 20
 （默认 ≥ 43；`--max-requests 100` 时 ≥ 123）；不足时只完成已发生的
 预检，零推理停止。
 
 预检 2 必须同时成立：返回的 `data.model` 与允许列表精确一致；
 `data.endpoints` 恰为 1 个；该端点的 `provider_name` 非空（固定）；
-其 `pricing` 的 `prompt`、`completion`、`request` 三费均可解释为零
-（数值或字符串能解析为有限 0）。缺失、非零或未知计费字段不通过。
+其 `pricing` 恰好只含 `prompt`、`completion`、`request` 三费且均
+可解释为零（数值或字符串能解析为有限 0）。缺失、非零或未知
+计费字段不通过。
 
 推理请求只含三字段：`model`、`state`（脱敏、限长 500 字的摘要序列化）、
 `questions`（每个允许值恰一个 noul 问题，顺序与 `valuesFor` 一致），
@@ -69,10 +73,11 @@ node scripts/decision-replay.ts \
   重定向响应都计入。
 - 推理串行，相邻两次推理起点间隔至少 3.2 秒；单调用超时沿用回放
   的 `--timeout-ms`。
-- 非 2xx、网络失败、超时/取消、响应缺失或模型/提供方不一致、
-  `usage.cost` 缺失/非法/非零，全部锁停后续调用（之后每次
-  `decide` 立即失败、零新请求）。非 2xx 或网络失败时费用未知，
-  绝不写成 0。
+- 非 2xx、网络失败（含后检失败）、超时/取消（含响应 body 读取
+  阶段）、响应缺失或模型/提供方不一致、`usage.cost`
+  缺失/非法/非零，全部锁停后续调用（之后每次 `decide`
+  立即失败、零新请求）。预检失败发生在模型构造阶段，无模型
+  可锁。非 2xx 或网络失败时费用未知，绝不写成 0。
 - 无自动重试、无降级、无付费模型、无备用提供方：预检任意失败
   都在推理前失败关闭。取消是控制流：回放不落盘取消记录，
   适配器同时锁停，后续回放须新开会话。
@@ -108,4 +113,6 @@ node scripts/decision-replay.ts \
 `src/decision/openrouter-protocol.ts`、
 `tests/unit/decision-openrouter.test.ts` 与本文档，并把
 `scripts/decision-replay.ts` 的 `--model` 恢复为仅 `fake` 即可；
+同时删除 `docs/plan/decision-l0.md` 的 §7 扩展说明与
+`loops/index.md` 中 0247 行及 `loops/0247-decision-openrouter/`。
 观察器核心、回放与存储契约未改，无数据迁移。

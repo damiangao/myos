@@ -102,17 +102,18 @@ function isNonNegativeInteger(v: unknown): v is number {
 }
 
 /**
- * Read the remaining free quota from a key payload. `remaining` wins when it
- * is a legal non-negative integer; otherwise `free_model_daily_requests`,
- * otherwise a derivable `limit - usage`. Anything else is untrusted (null)
- * and must fail closed before any inference.
+ * Read the remaining free quota from a key payload, in the frozen order:
+ * `remaining`, then `free_model_daily_requests`, then a derivable
+ * `limit - used`. A field that is present but invalid is untrusted on
+ * its own and never falls back to a later field; anything unreadable
+ * returns null and must fail closed before any inference.
  */
 export function parseOpenRouterQuota(data: unknown): number | null {
   if (!isRecord(data)) return null;
-  if (isNonNegativeInteger(data.remaining)) return data.remaining;
-  if (isNonNegativeInteger(data.free_model_daily_requests)) return data.free_model_daily_requests;
-  if (isNonNegativeInteger(data.limit) && isNonNegativeInteger(data.usage) && data.limit >= data.usage) {
-    return data.limit - data.usage;
+  if ('remaining' in data) return isNonNegativeInteger(data.remaining) ? data.remaining : null;
+  if ('free_model_daily_requests' in data) return isNonNegativeInteger(data.free_model_daily_requests) ? data.free_model_daily_requests : null;
+  if (isNonNegativeInteger(data.limit) && isNonNegativeInteger(data.used) && data.limit >= data.used) {
+    return data.limit - data.used;
   }
   return null;
 }
@@ -127,9 +128,14 @@ function isExplicableZero(v: unknown): boolean {
   return false;
 }
 
-/** Zero price means input, output and request fees are all explicably zero. */
+/**
+ * Zero price means exactly the three public fees - input, output and
+ * request - are present and all explicably zero. Unknown extra fee keys
+ * are rejected conservatively instead of ignored.
+ */
 export function isOpenRouterZeroPrice(pricing: unknown): boolean {
   if (!isRecord(pricing)) return false;
+  if (Object.keys(pricing).sort().join(',') !== 'completion,prompt,request') return false;
   return isExplicableZero(pricing.prompt) && isExplicableZero(pricing.completion) && isExplicableZero(pricing.request);
 }
 

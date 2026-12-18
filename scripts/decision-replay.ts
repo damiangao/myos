@@ -56,7 +56,7 @@ function parseArgs(argv: string[]): { snapshotRoot: string; runId: string; outDi
   const timeoutMs = out['timeout-ms'] === undefined ? undefined : Number(out['timeout-ms']);
   if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) usage('invalid --timeout-ms');
   const maxRequests = out['max-requests'] === undefined ? undefined : Number(out['max-requests']);
-  return { snapshotRoot: out['snapshot-root']!, runId: out['run']!, outDir: out['out']!, ...(out['model'] ? { model: out['model'] } : {}), ...(window !== undefined ? { window } : {}), ...(timeoutMs !== undefined ? { timeoutMs } : {}), ...(maxRequests !== undefined ? { maxRequests } : {}) };
+  return { snapshotRoot: out['snapshot-root']!, runId: out['run']!, outDir: out['out']!, ...(out['model'] !== undefined ? { model: out['model'] } : {}), ...(window !== undefined ? { window } : {}), ...(timeoutMs !== undefined ? { timeoutMs } : {}), ...(maxRequests !== undefined ? { maxRequests } : {}) };
 }
 
 const args = parseArgs(process.argv.slice(2));
@@ -68,12 +68,14 @@ if (args.maxRequests !== undefined && (!Number.isInteger(args.maxRequests) || ar
 if (spec.kind === 'openrouter' && args.timeoutMs !== undefined && args.timeoutMs < OPENROUTER_MIN_TIMEOUT_MS) {
   usage(`--timeout-ms must be >= ${OPENROUTER_MIN_TIMEOUT_MS} for OpenRouter`);
 }
-// Only the explicit OpenRouter path constructs the network adapter; the fake
-// path stays synchronous and never reads credentials or sends a request.
-const model = spec.kind === 'openrouter'
-  ? await createOpenRouterDecisionModel({ modelId: spec.modelId, ...(args.maxRequests !== undefined ? { maxRequests: args.maxRequests } : {}) })
-  : createFakeDecisionModel();
 try {
+  // Only the explicit OpenRouter path constructs the network adapter; the
+  // fake path stays synchronous and never reads credentials or sends a
+  // request. Credential and precheck failures land in the same catch below
+  // so they exit 2 with a clean message instead of an unhandled rejection.
+  const model = spec.kind === 'openrouter'
+    ? await createOpenRouterDecisionModel({ modelId: spec.modelId, ...(args.maxRequests !== undefined ? { maxRequests: args.maxRequests } : {}) })
+    : createFakeDecisionModel();
   const summary = await runReplay({ snapshotRoot: args.snapshotRoot, runId: args.runId, outDir: args.outDir, model, ...(args.window !== undefined ? { windowSize: args.window } : {}), ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}) });
   console.log(JSON.stringify({ runId: summary.runId, model: model.version, turns: summary.turns, written: summary.written, duplicates: summary.duplicates, errors: summary.errors }, null, 1));
   process.exit(0);

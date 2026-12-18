@@ -38,8 +38,9 @@
 - 修改 `scripts/decision-replay.ts`：新增 `--max-requests` 并扩展
   `--model` 显式 opt-in；模型/上限/超时在读凭据与联网前校验；
   fake 路径同步构造、零凭据读取、零网络。
-- 新增 `tests/unit/decision-openrouter.test.ts`（27 条）：
-  全部注入 fetch/假凭据/假时钟/假等待，不访真实端点。
+- 新增 `tests/unit/decision-openrouter.test.ts`（27 条，返工后 30 条）：
+  全部注入 fetch/假凭据/假时钟/假等待，不访真实端点；注入 fetch
+  内部断言固定主机，任意用例都不会误触真实端点。
 - 新增 `docs/plan/decision-openrouter.md`，并对
   `docs/plan/decision-l0.md` 做最小扩展说明（§7）。
 
@@ -60,11 +61,35 @@
 - 0 价与额度判定以预检时可读字段为准；额度异常在推理期反映为
   对应 HTTP/耗尽错误，适配器锁停且零新请求。
 
+## 独立复核返工（2026-12-18，P0×1、P1×2 全部修复）
+
+- **P0 额度字段**：`parseOpenRouterQuota` 改回合同字段 `limit - used`
+  （此前误读 `usage`）；`remaining`/`free_model_daily_requests`
+  存在但非法时直接判不可信、永不回退；文档 §2 与测试同步
+  （含 `usage` 不得算额度的负向断言与工厂层无回退用例）。
+- **P1 CLI 工厂 try/catch**：工厂构造移入统一 try，缺凭据/预检
+  失败走 `decision-replay: <message>` + exit 2；新增 CLI 空 HOME
+  缺凭据回归（断言 exit 2、无栈痕、无密钥）；评审者复现命令
+  已从 exit 1 堆栈变为干净 exit 2。
+- **P1 body 锁停竞态**：`response.json()` 改包 `withAbort`，
+  且 `decide` 在 abort 时同步置锁、sleep 返回后复查 `locked`；
+  新增「body 挂起 + replay 超时」回归：仅 1 次推理请求，
+  后续 `decide` 立即锁停且零新请求。
+- **P2**：后检失败统一锁停（含 429/网络/不可信载荷用例）；
+  文档明确预检/后检 GET 无截止时间、不受 `--timeout-ms` 覆盖；
+  `--model ""` 判非法；pricing 出现未知键保守拒绝；
+  `--max-requests` 文档澄清（提供时一律校验、fake 不用值）；
+  文档回滚补 §7 与索引行删除；`fakeFetch` 强制固定主机断言。
+- 红绿：返工后 `decision-openrouter` 30/30、`decision-*` 105/105、
+  `npm test` 721/721，typecheck / check-comments / spec:verify /
+  `git diff --check` 全过。
+
 ## 交付小节
 
 - 本地分支 `feat/decision-openrouter-model`，基线 `a9f0183`，
-  本地提交已创建（不推送，见分支 HEAD）。验证后已删除本级
-  `node_modules` 并确认不存在；`package.json` 与
-  `package-lock.json` 无差异。
+  本地提交已创建（不推送）。验证后已删除本级 `node_modules`
+  并确认不存在；`package.json` 与 `package-lock.json` 无差异。
+  PR #8 分支未改动。
 - 待主会话处理：独立代码评审、draft 堆叠 PR（base 先为
   `feat/decision-l0-offline-observer`）、真实免费模型烟测授权。
+  任务 §11 边界：PR #8 合并后 rebase 到 main、重跑门禁、改 base。

@@ -14,6 +14,8 @@
  * network, unreadable, mismatched, or nonzero-cost response locks the
  * adapter so later calls make zero fetches. Errors only carry static
  * labels and HTTP statuses: never the credential, headers, or body.
+ * Precheck and postcheck GETs carry no deadline of their own;
+ * `--timeout-ms` only bounds the replay-driven inference calls.
  */
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -244,62 +246,79 @@ export async function createOpenRouterDecisionModel(options: OpenRouterModelOpti
       const summary = input.judgment === 'progress-stagnation' ? input.window : input.turn;
       if (!summary) throw new OpenRouterError(`openrouter ${input.judgment}: missing summary`);
       const signal = input.signal;
-      if (lastInferenceStart !== null) {
-        const wait = OPENROUTER_MIN_SPACING_MS - (now() - lastInferenceStart);
-        if (wait > 0) {
-          try {
-            await sleep(wait, signal);
-          } catch {
-            locked = 'aborted';
-            throw new OpenRouterError('openrouter adapter locked after aborted');
+      // Lock synchronously on abort so a caller that has already moved to the
+      // next judgment (e.g. after a replay timeout) can never send another
+      // inference while this one is still settling.
+      const onAbort = () => {
+        locked = 'aborted';
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      try {
+        if (lastInferenceStart !== null) {
+          const wait = OPENROUTER_MIN_SPACING_MS - (now() - lastInferenceStart);
+          if (wait > 0) {
+            try {
+              await sleep(wait, signal);
+            } catch {
+              locked = 'aborted';
+              throw new OpenRouterError('openrouter adapter locked after aborted');
+            }
           }
         }
-      }
-      if (signal.aborted) {
-        locked = 'aborted';
-        throw new OpenRouterError('openrouter adapter locked after aborted');
-      }
-      if (!budget.reserveInference()) throw new OpenRouterError('openrouter request budget exhausted');
-      lastInferenceStart = now();
-      const request = buildOpenRouterRequest(modelId, input.judgment, summary);
-      let response: OpenRouterFetchResponse;
-      try {
-        response = await withAbort(
-          fetchImpl(OPENROUTER_INFERENCE_URL, {
-            method: 'POST',
-            headers: { ...authHeaders, 'Content-Type': 'application/json' },
-            body: JSON.stringify(request),
+        if (locked) throw new OpenRouterError(`openrouter adapter locked after ${locked}`);
+        if (signal.aborted) {
+          locked = 'aborted';
+          throw new OpenRouterError('openrouter adapter locked after aborted');
+        }
+        if (!budget.reserveInference()) throw new OpenRouterError('openrouter request budget exhausted');
+        lastInferenceStart = now();
+        const request = buildOpenRouterRequest(modelId, input.judgment, summary);
+        let response: OpenRouterFetchResponse;
+        try {
+          response = await withAbort(
+            fetchImpl(OPENROUTER_INFERENCE_URL, {
+              method: 'POST',
+              headers: { ...authHeaders, 'Content-Type': 'application/json' },
+              body: JSON.stringify(request),
+              signal,
+              redirect: 'manual',
+            }),
             signal,
-            redirect: 'manual',
-          }),
-          signal,
-        );
-      } catch {
-        locked = 'network-failure';
-        throw new OpenRouterError(`openrouter ${input.judgment}: network failure`);
-      }
-      if (!response.ok) lock(`http-${response.status}`);
-      let json: unknown;
-      try {
-        json = await response.json();
-      } catch {
-        locked = 'invalid-response';
-        throw new OpenRouterError(`openrouter ${input.judgment}: response is not readable JSON`);
-      }
-      try {
-        return parseOpenRouterInference(json, input.judgment, pinned.model, pinned.provider);
-      } catch (e) {
-        locked = 'invalid-response';
-        throw e instanceof OpenRouterError ? e : new OpenRouterError(`openrouter ${input.judgment}: invalid response`);
+          );
+        } catch {
+          locked = 'network-failure';
+          throw new OpenRouterError(`openrouter ${input.judgment}: network failure`);
+        }
+        if (!response.ok) lock(`http-${response.status}`);
+        let json: unknown;
+        try {
+          json = await withAbort(response.json(), signal);
+        } catch {
+          locked = 'invalid-response';
+          throw new OpenRouterError(`openrouter ${input.judgment}: response is not readable JSON`);
+        }
+        try {
+          return parseOpenRouterInference(json, input.judgment, pinned.model, pinned.provider);
+        } catch (e) {
+          locked = 'invalid-response';
+          throw e instanceof OpenRouterError ? e : new OpenRouterError(`openrouter ${input.judgment}: invalid response`);
+        }
+      } finally {
+        signal.removeEventListener('abort', onAbort);
       }
     },
     async postcheck(): Promise<number> {
       if (locked) throw new OpenRouterError(`openrouter adapter locked after ${locked}`);
       if (postcheckDone) throw new OpenRouterError('openrouter postcheck already done');
       postcheckDone = true;
-      const quota = parseOpenRouterQuota(await fetchData(OPENROUTER_KEY_URL, 'postcheck'));
-      if (quota === null) throw new OpenRouterError('openrouter postcheck: untrusted quota payload');
-      return quota;
+      try {
+        const quota = parseOpenRouterQuota(await fetchData(OPENROUTER_KEY_URL, 'postcheck'));
+        if (quota === null) throw new OpenRouterError('openrouter postcheck: untrusted quota payload');
+        return quota;
+      } catch (e) {
+        locked = 'postcheck-failure';
+        throw e instanceof OpenRouterError ? e : new OpenRouterError('openrouter postcheck: network failure');
+      }
     },
   };
   return model;
