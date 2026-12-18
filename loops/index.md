@@ -53,3 +53,4 @@
 | 0243 | OTLP 导出漏 trace：中断轮也导出、close 全量 flush | closed | 0 | +3 | ~1h |
 | 0244 | 新进程自动加载私有 otel.env（白名单/0600/不混用） | closed | 0 | +3 | ~1h |
 | 0245 | 默认 reviewer 首次派发路由到 weak | closed | 0 | 0 | ~20min |
+| 0246 | Decision L0 离线决策观察器（只读回放三判） | closed | 0 | 0 | ~1h |
