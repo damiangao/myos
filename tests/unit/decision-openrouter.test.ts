@@ -404,6 +404,20 @@ test('quota parsing: remaining, free_model_daily_requests, limit-used; present-b
   assert.equal(parseOpenRouterQuota({}), null);
   assert.equal(parseOpenRouterQuota(null), null);
   assert.equal(parseOpenRouterQuota({ remaining: '50', free_model_daily_requests: 12 }), null, 'a present-but-invalid remaining never falls back');
+  // Real nested quota object shape (bench preflight: { used: 0, limit: 1000, remaining: 1000 }).
+  assert.equal(parseOpenRouterQuota({ free_model_daily_requests: { used: 0, limit: 1000, remaining: 1000 } }), 1000);
+  assert.equal(parseOpenRouterQuota({ free_model_daily_requests: { used: 100, limit: 1000 } }), 900, 'a nested object without remaining derives limit-used');
+  assert.equal(parseOpenRouterQuota({ free_model_daily_requests: 0 }), 0);
+  assert.equal(parseOpenRouterQuota({ free_model_daily_requests: { remaining: 50, limit: 'x', used: 0 } }), 50, 'a valid nested remaining wins even when the sibling fields are junk');
+  assert.equal(parseOpenRouterQuota({ free_model_daily_requests: { used: 0, limit: 1000, remaining: 1000 }, limit: 5, used: 4 }), 1000, 'the nested object outranks the outer limit-used');
+  assert.equal(parseOpenRouterQuota({ free_model_daily_requests: { remaining: -1, limit: 1000, used: 0 } }), null, 'a present-but-invalid nested remaining never falls back');
+  assert.equal(parseOpenRouterQuota({ free_model_daily_requests: { remaining: '1000', limit: 1000, used: 0 } }), null);
+  assert.equal(parseOpenRouterQuota({ free_model_daily_requests: { used: 2000, limit: 1000 } }), null, 'used greater than limit inside the object is untrusted');
+  assert.equal(parseOpenRouterQuota({ free_model_daily_requests: { limit: '1000', used: 0 } }), null, 'a present-but-invalid nested limit never falls back');
+  assert.equal(parseOpenRouterQuota({ free_model_daily_requests: { limit: 1000 } }), null, 'a missing nested used is untrusted');
+  assert.equal(parseOpenRouterQuota({ free_model_daily_requests: '1000' }), null, 'a string nested quota is rejected');
+  assert.equal(parseOpenRouterQuota({ free_model_daily_requests: -5 }), null, 'a negative nested quota is rejected');
+  assert.equal(parseOpenRouterQuota({ free_model_daily_requests: undefined } as Record<string, unknown>), null);
   assert.equal(parseOpenRouterQuota({ remaining: '50', limit: 100, used: 20 }), null, 'a present-but-invalid remaining never falls back to limit-used');
   assert.equal(parseOpenRouterQuota({ free_model_daily_requests: -1, limit: 100, used: 20 }), null, 'a present-but-invalid free_model_daily_requests never falls back');
 });
@@ -495,11 +509,17 @@ test('factory: quota field variants (free_model_daily_requests, limit-used) and 
   await makeModel({ fetchImpl: freeField.fetchImpl });
   assert.equal(freeField.calls.length, 2, 'free_model_daily_requests counts as remaining');
 
+  // Real nested preflight shape passes the factory precheck end to end.
+  const nested = fakeFetch([jsonResponse(quotaPayload({ usage: 11.7, free_model_daily_requests: { used: 0, limit: 1000, remaining: 1000 } })), jsonResponse(endpointsPayload()), jsonResponse(inferencePayload(okAnswers()))]);
+  const nestedModel = await makeModel({ fetchImpl: nested.fetchImpl });
+  await decideTurn(nestedModel);
+  assert.equal(nested.calls.length, 3, 'the real nested quota object reaches inference');
+
   const derived = fakeFetch([jsonResponse(quotaPayload({ limit: 100, used: 20 })), jsonResponse(endpointsPayload())]);
   await makeModel({ fetchImpl: derived.fetchImpl });
   assert.equal(derived.calls.length, 2, 'limit-used counts as remaining');
 
-  for (const data of [{ limit: 10, used: 20 }, { remaining: '500' }, { remaining: '50', limit: 100, used: 20 }, {}, { remaining: -1 }]) {
+  for (const data of [{ limit: 10, used: 20 }, { remaining: '500' }, { remaining: '50', limit: 100, used: 20 }, { free_model_daily_requests: { used: 2000, limit: 1000 } }, { free_model_daily_requests: { remaining: '1000', limit: 1000, used: 0 } }, { free_model_daily_requests: '500' }, {}, { remaining: -1 }]) {
     const untrusted = fakeFetch([jsonResponse(quotaPayload(data))]);
     await assert.rejects(() => makeModel({ fetchImpl: untrusted.fetchImpl }), /untrusted|quota/);
     assert.equal(untrusted.calls.length, 1, `untrusted quota ${JSON.stringify(data)} stops with zero inference`);

@@ -104,9 +104,21 @@
 - **版本**：`or-proto-v1 → or-proto-v2`，规则 `r1 → r2`；版本串
   用固定 provider 与去 `:free` 基名，不依赖快照后缀。
 - **红绿**：新测试对旧实现 0 通过（红）；新实现对新测试 34/34
-  （绿）；`decision-*` 全量与 `npm test` 见本轮门禁小节。
+  （绿）；`decision-*` 109/109、`npm test` 725/725，
+  typecheck / check:comments / spec:verify / `git diff --check`
+  均退出 0。
 - **额度预检**：维持既有 `/key` 字段读取与门槛（`used`），
   本次无未证矛盾，未重构。
+- **嵌套额度小修（同日紧随）**：bench 真实预检与研究记录确认
+  `free_model_daily_requests` 为嵌套对象 `{ used, limit, remaining }`
+  （如 `{ used: 0, limit: 1000, remaining: 1000 }`）；此前只接受
+  单值整数会把真实对象判 null 并零推理失败关闭。已按顺序
+  补齐嵌套读取（对象内 `remaining` 优先、无则 `limit-used`
+  差值、存在但非法不回退，单值兼容保留），补真形状 factory
+  夹具与非法/越界用例。门禁更新为 decision-* 109/109、
+  npm test 725/725（仍为 34 个 openrouter 用例，新增为嵌套
+  断言）、各命令退出 0；删除未使用导出
+  `OPENROUTER_QUESTION_KEY_SHAPE`。
 
 ## 交付小节
 

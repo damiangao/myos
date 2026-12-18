@@ -40,10 +40,14 @@ node scripts/decision-replay.ts \
 | 可选后检（单次，不自动触发） | `GET /api/v1/key` |
 
 预检 1 读取剩余量，顺序固定：`data.remaining` →
-`data.free_model_daily_requests` → `data.limit - data.used`
-（`limit` 与 `used` 均为合法非负整数且 `limit >= used`）。
-字段一旦存在但非法即视为不可信，不回退到后续字段；其余形状
-推理前失败关闭。剩余量必须 ≥ 本次计划总 HTTP 上限 + 20
+`data.free_model_daily_requests` → `data.limit - data.used`。
+其中 `free_model_daily_requests` 可能是单值非负整数（兼容旧
+夹具），也可能是真实嵌套对象 `{ used, limit, remaining }`
+（如 bench 预检看到的 `{ used: 0, limit: 1000, remaining: 1000 }`）：
+嵌套对象内有 `remaining` 时必须合法并直接采用；无 `remaining` 时
+须 `limit`/`used` 均合法且 `limit >= used`，取差值。字段无论
+外层还是嵌套层一旦存在但非法都不可信且不回退到其他字段；其余
+形状推理前失败关闭。剩余量必须 ≥ 本次计划总 HTTP 上限 + 20
 （默认 ≥ 43；`--max-requests 100` 时 ≥ 123）；不足时只完成已发生的
 预检，零推理停止。
 

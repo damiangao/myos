@@ -73,9 +73,6 @@ export function openRouterEndpointsPath(modelId: string): string {
   return `/api/v1/models/${path}/endpoints`;
 }
 
-/** Safe shape every frozen question key matches (stable, unique ASCII tokens). */
-export const OPENROUTER_QUESTION_KEY_SHAPE = /^[a-z][a-z0-9-]*$/;
-
 export interface OpenRouterQuestion {
   type: 'noul';
   instructions: string;
@@ -204,15 +201,28 @@ function isNonNegativeInteger(v: unknown): v is number {
 
 /**
  * Read the remaining free quota from a key payload, in the frozen order:
- * `remaining`, then `free_model_daily_requests`, then a derivable
- * `limit - used`. A field that is present but invalid is untrusted on
- * its own and never falls back to a later field; anything unreadable
- * returns null and must fail closed before any inference.
+ * outer `remaining`, then `free_model_daily_requests`, then a derivable
+ * outer `limit - used`. A present-but-invalid field never falls back to a
+ * later field. `free_model_daily_requests` may be a single non-negative
+ * integer (legacy fixture shape) or the real nested quota object
+ * (`{ used, limit, remaining }`), whose own `remaining` wins when
+ * present and whose `limit - used` difference is used otherwise.
+ * Anything unreadable returns null and must fail closed.
  */
 export function parseOpenRouterQuota(data: unknown): number | null {
   if (!isRecord(data)) return null;
   if ('remaining' in data) return isNonNegativeInteger(data.remaining) ? data.remaining : null;
-  if ('free_model_daily_requests' in data) return isNonNegativeInteger(data.free_model_daily_requests) ? data.free_model_daily_requests : null;
+  if ('free_model_daily_requests' in data) {
+    const quota = data.free_model_daily_requests;
+    if (isNonNegativeInteger(quota)) return quota;
+    if (isRecord(quota)) {
+      if ('remaining' in quota) return isNonNegativeInteger(quota.remaining) ? quota.remaining : null;
+      if (isNonNegativeInteger(quota.limit) && isNonNegativeInteger(quota.used) && quota.limit >= quota.used) {
+        return quota.limit - quota.used;
+      }
+    }
+    return null;
+  }
   if (isNonNegativeInteger(data.limit) && isNonNegativeInteger(data.used) && data.limit >= data.used) {
     return data.limit - data.used;
   }
