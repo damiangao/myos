@@ -53,10 +53,18 @@ async function configureCliProxy() {
   const https = httpsEnv ?? fallback;
   if (!http && !https) return;
   const { EnvHttpProxyAgent, setGlobalDispatcher } = await import('undici');
+  // OTLP exports bypass the proxy by default (direct connection): the proxy
+  // agent serves model traffic, and a proxy blocking the trace port would
+  // silently eat traces. In-process only; MYOS_OTEL_USE_PROXY=1 opts back in.
+  let noProxy = env.no_proxy ?? env.NO_PROXY;
+  try {
+    const { loadOtelConfig, withOtelNoProxy } = await import('./telemetry/otel-config.ts');
+    noProxy = withOtelNoProxy(noProxy, loadOtelConfig());
+  } catch { /* proxy setup must not break because of otel config */ }
   try {
     // Match pi's transport while preserving any preloaded fetch budget guard.
     setGlobalDispatcher(new EnvHttpProxyAgent({
-      httpProxy: http, httpsProxy: https, noProxy: env.no_proxy ?? env.NO_PROXY,
+      httpProxy: http, httpsProxy: https, noProxy,
       allowH2: false, proxyTunnel: true, headersTimeout: 300_000, bodyTimeout: 300_000,
     }));
   } catch {
@@ -216,11 +224,54 @@ function usage(out: NodeJS.WritableStream = process.stderr): void {
   myos state [--write]           查看 / 更新 STATE.md 的机器段
   myos coverage [--days N]       覆盖率（MYOS 活跃时长 / 总活跃时长）
   myos otel check                发一个探针 trace 并打印 traceId（验证观测是否真的通）
+  myos otel status               只看是否已配置（不打印密钥）
   myos chat "<message>" [--driver pi-cli] [--dir <path>] [--tools a,b] [--home <dir>]
   myos [-c | --continue]       继续当前会话；默认每次打开都是新会话（显式 --new 同理）
   myos --resume <id>           恢复某个会话（id 或唯一前缀）
   代理：优先使用 HTTP_PROXY/HTTPS_PROXY，未设置时读取 pi 的 httpProxy，支持 NO_PROXY
 `);
+}
+
+async function otelCommand(sub: string | undefined): Promise<number> {
+  const tel = await import('./telemetry/otlp.ts');
+  const oc = await import('./telemetry/otel-config.ts');
+  if (sub === 'status') {
+    const source = oc.otelConfigSource();
+    const cfg = oc.loadOtelConfig();
+    if (!cfg) { process.stdout.write(`未配置上报（默认关闭，不导出）。设置环境变量 OTEL_EXPORTER_OTLP_TRACES_ENDPOINT / _HEADERS，或写入 ${oc.otelConfigFilePath() ?? 'otel.env'}（KEY=VALUE，chmod 600）后运行。\n`); return 0; }
+    const problem = tel.configProblem(cfg);
+    const sourceLabel = source === 'env' ? '环境变量'
+      : source === 'file' ? `文件 ${oc.otelConfigFilePath() ?? 'otel.env'}` : '未知';
+    process.stdout.write(`已配置（来源：${sourceLabel}）\n` +
+      `  服务名: ${cfg.serviceName}\n  发送正文: ${cfg.sendContent ? '开' : '关（默认）'}\n` +
+      (problem ? `  配置问题: ${problem}\n` : '  配置自检: 通过\n'));
+    return problem ? 3 : 0;
+  }
+  if (sub !== 'check') { process.stderr.write('用法：myos otel check|status\n'); return 2; }
+  const cfg = oc.loadOtelConfig();
+  if (!cfg) {
+    process.stderr.write('没有 OTEL 配置（导出已关闭）。需要：\n' +
+      '  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://<host>/v1/traces\n' +
+      '  OTEL_EXPORTER_OTLP_TRACES_HEADERS="x-tls-otel-tracetopic=…,x-tls-otel-apikey=…,x-tls-otel-region=…"\n' +
+      `  或写入 ${oc.otelConfigFilePath() ?? 'otel.env'}（仅这两行，chmod 600）\n`);
+    return 3;
+  }
+  const problem = tel.configProblem(cfg);
+  if (problem) { process.stderr.write(`配置有问题：${problem}\n`); return 3; }
+  // Send a minimal trace: only finding the traceId in the panel counts as working
+  const runId = `r-otel${Date.now().toString(36).slice(-4)}`;
+  const now = new Date().toISOString();
+  const events: any[] = [
+    { seq: 1, ts: now, type: 'run.started', run_id: runId, correlation_id: 'c-probe', payload: { via: 'otel-check', model: 'probe/probe' } },
+    { seq: 2, ts: now, type: 'run.finished', run_id: runId, correlation_id: 'c-probe', payload: { status: 'ok' } },
+  ];
+  const r = await tel.exportTraces(events, cfg);
+  const traceId = tel.traceIdOf(runId);
+  if (!r.ok) { process.stderr.write(`失败：${r.error}\n`); return 1; }
+  process.stdout.write(`已发送。\n  traceId: ${traceId}\n  run: ${runId}\n  服务名: ${cfg.serviceName}\n` +
+    `  证书校验: 开（系统信任链）\n  发送正文: ${cfg.sendContent ? '开' : '关（默认，只发长度与 id）'}\n` +
+    `去面板按 traceId 搜索；搜不到说明后端没真正存下，不能算通。\n`);
+  return 0;
 }
 
 export async function main(argv: string[]): Promise<number> {
@@ -382,30 +433,7 @@ export async function main(argv: string[]): Promise<number> {
   }
 
   if (cmd === 'otel') {
-    if (rest[0] !== 'check') { process.stderr.write('用法：myos otel check\n'); return 2; }
-    const tel = await import('./telemetry/otlp.ts');
-    const cfg = tel.configFromEnv();
-    if (!cfg) {
-      process.stderr.write('没有 OTEL 配置。需要：\n' +
-        '  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://<host>/v1/traces\n' +
-        '  OTEL_EXPORTER_OTLP_TRACES_HEADERS="x-tls-otel-tracetopic=…,x-tls-otel-apikey=…,x-tls-otel-region=…"\n');
-      return 3;
-    }
-    const problem = tel.configProblem(cfg);
-    if (problem) { process.stderr.write(`配置有问题：${problem}\n`); return 3; }
-    // Send a minimal trace: only finding the traceId in the panel counts as working
-    const runId = `r-otel${Date.now().toString(36).slice(-4)}`;
-    const now = new Date().toISOString();
-    const events: any[] = [
-      { seq: 1, ts: now, type: 'run.started', run_id: runId, correlation_id: 'c-probe', payload: { via: 'otel-check', model: 'probe/probe' } },
-      { seq: 2, ts: now, type: 'run.finished', run_id: runId, correlation_id: 'c-probe', payload: { status: 'ok' } },
-    ];
-    const r = await tel.exportTraces(events, cfg);
-    const traceId = tel.traceIdOf(runId);
-    if (!r.ok) { process.stderr.write(`失败：${r.error}\n`); return 1; }
-    process.stdout.write(`已发送。\n  traceId: ${traceId}\n  run: ${runId}\n  服务名: ${cfg.serviceName}\n` +
-      `去面板按 traceId 搜索；搜不到说明后端没真正存下，不能算通。\n`);
-    return 0;
+    return otelCommand(rest[0]);
   }
 
   if (cmd === 'coverage') {

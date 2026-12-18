@@ -132,7 +132,7 @@ configured model tier — see [Configuring models](docs/guides/commands.md#confi
 | Memory recall | OpenViking-backed recall via `ov find` (first user message only, budgeted, read-only); degrades to no memory when `ov` is unavailable; `--no-memory` disables it for controlled comparisons |
 | Judgements | `/note` records a judgement bound to the latest run; `myos feedback` reviews them; `myos state` maintains the machine section of `STATE.md` |
 | Recipe runtime | `check` / `run` / `show` with event store (JSONL + SQLite), deterministic-node execution, per-run attribution |
-| Observability | `myos otel check` sends a probe trace and prints its `traceId`; `myos coverage` reports MYOS active time vs total |
+| Observability | `myos otel status` shows whether OTLP config is set (process env or private `~/.myos/otel.env`, never prints secrets); `myos otel check` sends a probe trace and prints its `traceId`; `myos coverage` reports MYOS active time vs total |
 | Model tiers | `weak` (OpenRouter) / `strong` tiers + named models in [`profiles/default.yaml`](profiles/default.yaml); `/model`, `/thinking`, `/settings` (persisted to `~/.myos/tiers.yaml`) |
 
 <a id="vision-vs-today"></a>

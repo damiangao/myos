@@ -11,11 +11,11 @@
     "myos": "./src/cli.ts"
   },
   "scripts": {
-    "test": "node --test 'spec/*.test.ts' 'tests/unit/*.test.ts'",
-    "test:unit": "node --test tests/unit/*.test.ts",
-    "test:spec": "node --test spec/*.test.ts",
-    "test:e2e": "node tests/e2e/coverage.ts",
-    "test:integration": "node --test 'tests/integration/*.test.ts'",
+    "test": "MYOS_OTEL_ENABLED=0 node --test 'spec/*.test.ts' 'tests/unit/*.test.ts'",
+    "test:unit": "MYOS_OTEL_ENABLED=0 node --test tests/unit/*.test.ts",
+    "test:spec": "MYOS_OTEL_ENABLED=0 node --test spec/*.test.ts",
+    "test:e2e": "MYOS_OTEL_ENABLED=0 node tests/e2e/coverage.ts",
+    "test:integration": "MYOS_OTEL_ENABLED=0 node --test 'tests/integration/*.test.ts'",
     "spec:list": "node scripts/spec-list.mjs",
     "spec:verify": "node scripts/spec-verify.mjs",
     "typecheck": "tsc --noEmit",
