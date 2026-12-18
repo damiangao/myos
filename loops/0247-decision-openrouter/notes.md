@@ -86,10 +86,10 @@
 
 ## 交付小节
 
-- 本地分支 `feat/decision-openrouter-model`，基线 `a9f0183`，
-  本地提交已创建（不推送）。验证后已删除本级 `node_modules`
-  并确认不存在；`package.json` 与 `package-lock.json` 无差异。
-  PR #8 分支未改动。
+- 本地分支 `feat/decision-openrouter-model`，基线 `a9f0183`；
+  代码提交 `2545215` + 返工提交 `022a361`（本补记提交收尾，
+  不推送）。验证后已删除本级 `node_modules` 并确认不存在；
+  `package.json` 与 `package-lock.json` 无差异。PR #8 分支未改动。
 - 待主会话处理：独立代码评审、draft 堆叠 PR（base 先为
   `feat/decision-l0-offline-observer`）、真实免费模型烟测授权。
   任务 §11 边界：PR #8 合并后 rebase 到 main、重跑门禁、改 base。
