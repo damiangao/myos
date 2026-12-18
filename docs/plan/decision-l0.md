@@ -175,3 +175,14 @@ node scripts/decision-replay.ts \
 用法见 §3；用法、红绿证据、命令结果、缺口与回滚记录在
 `loops/0246-decision-l0/notes.md`。设计未接入任何自动路径，
 回放脚本为唯一入口。
+
+## 7. 扩展：OpenRouter 免费模型（显式 opt-in）
+
+回放的 `--model` 除缺省/`fake` 外还接受显式
+`openrouter:perplexity/pplx-decider-v1.3:free`（唯一允许模型），
+以及可选 `--max-requests 20`（整数 1..100）。显式选择时才读凭据、
+跑额度/定价预检并发推理；其余路径与 §3 一致，零行为变化。
+冻结协议、预算、锁停、版本与失败边界见
+`docs/plan/decision-openrouter.md`，离线证据见
+`loops/0247-decision-openrouter/notes.md`。回放核心、结构校验与
+去重契约不变。

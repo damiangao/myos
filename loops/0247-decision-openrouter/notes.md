@@ -1,0 +1,70 @@
+# Decision OpenRouter 免费模型 Adapter（damiangao/sargassum，Worker B）
+
+## 目标
+
+独立分支实现显式启用的 OpenRouter Decisions 免费模型适配器：
+默认 fake 不变，仅允许 `perplexity/pplx-decider-v1.3:free`，
+离线完成实现、测试、文档与本地提交；不推送、不建 PR、不跑真实烟测。
+
+## 开工核对
+
+- 分支 `feat/decision-l0-offline-observer`，HEAD `a9f0183`，工作区干净；
+  目标分支 `feat/decision-openrouter-model` 不存在，新建于基线之上。
+- `loops/` 最高 0246，核对 0247 目录与索引均未占用，本轮用 0247。
+- 未读真实 `~/.pi/agent/auth.json`；读取器按
+  `{ "openrouter": { "key": "..." } }` 实现，测试用注入假凭据。
+
+## 依赖说明（一次已记录偏差）
+
+- `../snailfish` 不存在；`../manta` 的 `package-lock.json` 字节一致、
+  `dependencies`/`devDependencies` 完全一致、已安装版本与锁一致，
+  仅 5 个 test 脚本缺 `MYOS_OTEL_ENABLED=0` 前缀。
+- 已上报主会话并获批一次有记录偏差：只读 `cp -cR` APFS clone
+  `../manta/node_modules` 到本工作区供验证（非符号链接，内部相对链接
+  保留，未改兄弟工作区与清单/锁文件）。完成前删除本级
+  `node_modules` 并确认（见交付小节）。
+
+## 做了什么
+
+- 新增协议模块 `src/decision/openrouter-protocol.ts`：冻结允许模型、
+  固定主机与端点、请求形状（`model`/`state`/`questions`，每允许值
+  一问题）、阈值 0.5、零价与额度解析、`usage.cost` 严格校验、
+  `model_version` 归一（协议/规则/提供方/规范响应模型）。
+- 新增适配器 `src/decision/openrouter-model.ts`：异步工厂在回放前
+  完成认证/额度与端点/定价/提供方预检并固定两者；推理串行、间隔
+  ≥3.2s、无重试；HTTP 预算 `maxRequests+3`（默认 23 / 最大 103）；
+  非 2xx/网络/超时/成本/身份问题锁停后续调用；
+  仅显式选择后读凭据，凭据/头/正文不进错误与记录；可选单次后检。
+- 修改 `scripts/decision-replay.ts`：新增 `--max-requests` 并扩展
+  `--model` 显式 opt-in；模型/上限/超时在读凭据与联网前校验；
+  fake 路径同步构造、零凭据读取、零网络。
+- 新增 `tests/unit/decision-openrouter.test.ts`（27 条）：
+  全部注入 fetch/假凭据/假时钟/假等待，不访真实端点。
+- 新增 `docs/plan/decision-openrouter.md`，并对
+  `docs/plan/decision-l0.md` 做最小扩展说明（§7）。
+
+## 红绿证据
+
+- 红：实现前新测试 `ERR_MODULE_NOT_FOUND`（0/27）。
+- 绿：实现后 `decision-openrouter` 27/27、`decision-*` 102/102；
+  `npm test` 718/718；`npm run typecheck` 退出 0；
+  `npm run check:comments` 全英文通过；
+  `npm run spec:verify` 五项全 PASS；`git diff --check` 无问题。
+
+## 缺口与已知限制
+
+- 冻结的 `noul` 包络未对真实端点验证；真实免费模型烟测需独立授权、
+  只发一条合成请求。真实响应不符应直接失败上报、不得改写。
+- 可选后检不由 CLI 自动执行；预算仅预留其 1 次上限。
+- `state` 限长 500 字；`refs` 恒为空（协议无自由文本/引用）。
+- 0 价与额度判定以预检时可读字段为准；额度异常在推理期反映为
+  对应 HTTP/耗尽错误，适配器锁停且零新请求。
+
+## 交付小节
+
+- 本地分支 `feat/decision-openrouter-model`，基线 `a9f0183`，
+  本地提交已创建（不推送，见分支 HEAD）。验证后已删除本级
+  `node_modules` 并确认不存在；`package.json` 与
+  `package-lock.json` 无差异。
+- 待主会话处理：独立代码评审、draft 堆叠 PR（base 先为
+  `feat/decision-l0-offline-observer`）、真实免费模型烟测授权。

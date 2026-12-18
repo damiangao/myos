@@ -1,0 +1,693 @@
+// OpenRouter free-model adapter: offline protocol and wiring tests.
+//
+// Every case uses an injected fetch, a fake credential reader, a fake clock
+// and a fake sleep. No test reaches a real endpoint: the fake fetch asserts
+// the fixed https://openrouter.ai host and rejects anything else.
+import { test } from 'node:test';
+import assert from 'node:assert';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import {
+  OPENROUTER_ALLOWED_MODELS,
+  OPENROUTER_ADAPTER_PROTOCOL_VERSION,
+  OPENROUTER_RULE_VERSION,
+  OPENROUTER_THRESHOLD,
+  OPENROUTER_MIN_SPACING_MS,
+  OPENROUTER_MIN_TIMEOUT_MS,
+  OPENROUTER_DEFAULT_MAX_REQUESTS,
+  OPENROUTER_MAX_REQUESTS_LIMIT,
+  OPENROUTER_HTTP_OVERHEAD,
+  OPENROUTER_QUOTA_MARGIN,
+  OPENROUTER_API_BASE,
+  OpenRouterError,
+  isAllowedOpenRouterModel,
+  openRouterEndpointsPath,
+  buildOpenRouterQuestions,
+  buildOpenRouterRequest,
+  parseOpenRouterQuota,
+  isOpenRouterZeroPrice,
+  buildOpenRouterVersion,
+} from '../../src/decision/openrouter-protocol.ts';
+import {
+  OpenRouterHttpBudget,
+  readOpenRouterKeyFromText,
+  createOpenRouterDecisionModel,
+  type OpenRouterFetch,
+  type OpenRouterDecisionModel,
+} from '../../src/decision/openrouter-model.ts';
+import { runReplay } from '../../src/decision/replay.ts';
+import { valuesFor } from '../../src/decision/model.ts';
+import type { TurnSummary, WindowSummary } from '../../src/decision/types.ts';
+import { ev, makeSnapshot, readDecisions, resetSeq, TEST_RUN } from './decision-helpers.ts';
+
+const ALLOWED = 'perplexity/pplx-decider-v1.3:free';
+const PROVIDER = 'Perplexity';
+const FAKE_KEY = 'fake-openrouter-key-for-tests';
+const KEY_URL = `${OPENROUTER_API_BASE}/api/v1/key`;
+const ENDPOINTS_URL = `${OPENROUTER_API_BASE}/api/v1/models/perplexity/pplx-decider-v1.3:free/endpoints`;
+const INFERENCE_URL = `${OPENROUTER_API_BASE}/api/v1/chat/completions`;
+
+/** Minimal TurnSummary: the adapter only serializes it into state. */
+function turnSummary(overrides: Partial<TurnSummary> = {}): TurnSummary {
+  return {
+    turnIndex: 0,
+    taskIndex: 0,
+    nodeId: 'turn-1',
+    startSeq: 1,
+    inputKind: 'task_input',
+    inputPreview: 'fix the bug',
+    inputRef: 'seq:1:judgment.recorded',
+    taskInputPreview: 'fix the bug',
+    answerPreview: 'patched, done',
+    answerRef: 'seq:9:node.succeeded',
+    tools: [],
+    artifactCount: 0,
+    terminal: 'succeeded',
+    terminalReason: null,
+    attribution: 'ok',
+    readable: true,
+    unreadableReason: null,
+    refs: ['seq:1:judgment.recorded'],
+    ...overrides,
+  };
+}
+
+function windowSummary(overrides: Partial<WindowSummary> = {}): WindowSummary {
+  return {
+    endTurnIndex: 1,
+    startTurnIndex: 0,
+    windowSize: 2,
+    turns: [
+      { turnIndex: 0, completed: false, failedSig: 'x', toolSuccess: 0, readable: true },
+      { turnIndex: 1, completed: false, failedSig: 'x', toolSuccess: 0, readable: true },
+    ],
+    refs: [],
+    ...overrides,
+  };
+}
+
+interface FetchCall {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: string | null;
+  redirect: string | undefined;
+}
+
+/** Counting fake fetch: serves queued handlers in order, records every call. */
+function fakeFetch(handlers: ((call: FetchCall, index: number) => Promise<Response>)[] = []): { fetchImpl: OpenRouterFetch; calls: FetchCall[] } {
+  const calls: FetchCall[] = [];
+  const fetchImpl: OpenRouterFetch = async (url, init) => {
+    calls.push({ url: String(url), method: init?.method ?? 'GET', headers: { ...(init?.headers ?? {}) }, body: init?.body ?? null, redirect: init?.redirect });
+    const idx = calls.length - 1;
+    const handler = handlers[idx];
+    if (!handler) throw new Error(`unexpected fetch #${idx + 1}: ${url}`);
+    return handler(calls[idx]!, idx) as unknown as ReturnType<OpenRouterFetch>;
+  };
+  return { fetchImpl, calls };
+}
+
+const jsonResponse = (payload: unknown, status = 200) => async () => new Response(JSON.stringify(payload), { status });
+
+const quotaPayload = (data: Record<string, unknown>) => ({ data });
+
+const endpointsPayload = (overrides: Record<string, unknown> = {}) => ({
+  data: {
+    model: ALLOWED,
+    endpoints: [{ provider_name: PROVIDER, pricing: { prompt: '0', completion: '0', request: '0' } }],
+    ...overrides,
+  },
+});
+
+const inferencePayload = (questions: { value: string; probability?: unknown }[], overrides: Record<string, unknown> = {}) => ({
+  model: ALLOWED,
+  provider: PROVIDER,
+  questions,
+  usage: { cost: 0 },
+  ...overrides,
+});
+
+function fakeClock(start = 1_000_000) {
+  const sleeps: number[] = [];
+  let now = start;
+  return {
+    now: () => now,
+    advance: (ms: number) => {
+      now += ms;
+    },
+    sleeps,
+    sleep: async (ms: number, signal: AbortSignal) => {
+      if (signal.aborted) throw new Error('aborted-during-spacing');
+      sleeps.push(ms);
+      now += ms;
+    },
+  };
+}
+
+function fakeReader(key: string = FAKE_KEY) {
+  let reads = 0;
+  return {
+    read: () => {
+      reads += 1;
+      return key;
+    },
+    reads: () => reads,
+  };
+}
+
+async function makeModel(
+  options: {
+    maxRequests?: number;
+    fetchImpl: OpenRouterFetch;
+    readKey?: () => string;
+    clock?: ReturnType<typeof fakeClock>;
+    modelId?: string;
+  },
+): Promise<OpenRouterDecisionModel> {
+  const clock = options.clock ?? fakeClock();
+  return createOpenRouterDecisionModel({
+    modelId: options.modelId ?? ALLOWED,
+    ...(options.maxRequests !== undefined ? { maxRequests: options.maxRequests } : {}),
+    fetchImpl: options.fetchImpl,
+    readKey: options.readKey ?? (() => FAKE_KEY),
+    now: clock.now,
+    sleep: clock.sleep,
+  });
+}
+
+const decideTurn = (model: OpenRouterDecisionModel, overrides: Partial<TurnSummary> = {}) =>
+  model.decide({
+    judgment: 'turn-outcome',
+    turn: turnSummary(overrides),
+    allowedRefs: [],
+    signal: new AbortController().signal,
+  });
+
+/** A wired adapter with both prechecks served; returns calls + model. */
+async function wiredModel(inferencePayloads: unknown[] = [okOutcome()], maxRequests?: number) {
+  const okQuestions = valuesFor('turn-outcome').map((v, i) => ({ value: v, probability: i === 0 ? 0.9 : 0.01 }));
+  const { fetchImpl, calls } = fakeFetch([
+    jsonResponse(quotaPayload({ remaining: 500 })),
+    jsonResponse(endpointsPayload()),
+    ...inferencePayloads.map((p) => jsonResponse(p as Record<string, unknown>)),
+  ]);
+  const clock = fakeClock();
+  const model = await makeModel({ fetchImpl, clock, ...(maxRequests !== undefined ? { maxRequests } : {}) });
+  return { model, calls, clock, okQuestions };
+}
+
+/** Default success payload selecting the first turn-outcome value. */
+const okOutcome = (questions?: { value: string; probability: unknown }[]) =>
+  inferencePayload(questions ?? valuesFor('turn-outcome').map((v, i) => ({ value: v, probability: i === 0 ? 0.9 : 0.01 })));
+
+// --- Frozen protocol: constants, allow-list, request shape -------------------
+
+test('frozen protocol: exactly one allowed model, fixed host, documented bounds', () => {
+  assert.deepEqual([...OPENROUTER_ALLOWED_MODELS], [ALLOWED]);
+  assert.equal(isAllowedOpenRouterModel(ALLOWED), true);
+  assert.equal(isAllowedOpenRouterModel('perplexity/pplx-decider-v1.3:free '), false);
+  assert.equal(isAllowedOpenRouterModel('paid/model'), false);
+  assert.equal(OPENROUTER_API_BASE, 'https://openrouter.ai');
+  assert.equal(OPENROUTER_THRESHOLD, 0.5);
+  assert.equal(OPENROUTER_MIN_SPACING_MS, 3200);
+  assert.equal(OPENROUTER_MIN_TIMEOUT_MS, 10000);
+  assert.equal(OPENROUTER_DEFAULT_MAX_REQUESTS, 20);
+  assert.equal(OPENROUTER_MAX_REQUESTS_LIMIT, 100);
+  assert.equal(OPENROUTER_HTTP_OVERHEAD, 3);
+  assert.equal(OPENROUTER_QUOTA_MARGIN, 20);
+  assert.equal(OPENROUTER_DEFAULT_MAX_REQUESTS + OPENROUTER_HTTP_OVERHEAD + OPENROUTER_QUOTA_MARGIN, 43, 'default quota floor is 43');
+  assert.equal(OPENROUTER_MAX_REQUESTS_LIMIT + OPENROUTER_HTTP_OVERHEAD + OPENROUTER_QUOTA_MARGIN, 123, 'max quota floor is 123');
+  assert.equal(openRouterEndpointsPath(ALLOWED), '/api/v1/models/perplexity/pplx-decider-v1.3:free/endpoints');
+});
+
+test('request shape: exactly model/state/questions, one question per allowed value, redacted capped state', () => {
+  for (const judgment of ['turn-outcome', 'completion-evidence', 'progress-stagnation'] as const) {
+    const questions = buildOpenRouterQuestions(judgment);
+    assert.deepEqual(questions.map((q) => q.value), [...valuesFor(judgment)], `${judgment}: one frozen question per allowed value, in order`);
+  }
+  const secret = 'sk-proj-FAKE-SECRET-VALUE-123';
+  const request = buildOpenRouterRequest(ALLOWED, 'turn-outcome', turnSummary({ inputPreview: `key ${secret}` }));
+  assert.deepEqual(Object.keys(request), ['model', 'state', 'questions'], 'no unconfirmed request fields');
+  assert.equal(request.model, ALLOWED);
+  assert.equal(typeof request.state, 'string');
+  assert.ok(!request.state.includes('FAKE-SECRET'), 'state never carries the raw secret');
+  assert.ok(request.state.length <= 500, 'state is length-capped');
+  const windowRequest = buildOpenRouterRequest(ALLOWED, 'progress-stagnation', windowSummary());
+  assert.deepEqual(Object.keys(windowRequest), ['model', 'state', 'questions']);
+  assert.ok(!windowRequest.state.includes(FAKE_KEY));
+});
+
+test('quota parsing: remaining, free_model_daily_requests, limit-used; untrusted is null', () => {
+  assert.equal(parseOpenRouterQuota({ remaining: 7 }), 7);
+  assert.equal(parseOpenRouterQuota({ remaining: 0 }), 0);
+  assert.equal(parseOpenRouterQuota({ free_model_daily_requests: 9 }), 9);
+  assert.equal(parseOpenRouterQuota({ limit: 50, usage: 20 }), 30);
+  assert.equal(parseOpenRouterQuota({ limit: 10, usage: 10 }), 0);
+  assert.equal(parseOpenRouterQuota({ limit: 10, usage: 11 }), null, 'negative derived quota is untrusted');
+  assert.equal(parseOpenRouterQuota({ remaining: '50' }), null, 'string remaining is not accepted');
+  assert.equal(parseOpenRouterQuota({ remaining: -1 }), null);
+  assert.equal(parseOpenRouterQuota({ remaining: 1.5 }), null, 'fractional remaining is not accepted');
+  assert.equal(parseOpenRouterQuota({}), null);
+  assert.equal(parseOpenRouterQuota(null), null);
+  assert.equal(parseOpenRouterQuota({ remaining: '50', free_model_daily_requests: 12 }), 12, 'a present-but-invalid remaining falls through to the next trusted field');
+});
+
+test('zero-price check: only explicable zeros pass (missing, nonzero, unknown fail)', () => {
+  assert.equal(isOpenRouterZeroPrice({ prompt: '0', completion: '0', request: '0' }), true);
+  assert.equal(isOpenRouterZeroPrice({ prompt: '0.0', completion: '0.00', request: 0 }), true);
+  assert.equal(isOpenRouterZeroPrice({ prompt: '0', completion: '0' }), false, 'missing request fee fails');
+  assert.equal(isOpenRouterZeroPrice({ prompt: '0.0001', completion: '0', request: '0' }), false);
+  assert.equal(isOpenRouterZeroPrice({ prompt: '0', completion: 0.5, request: '0' }), false);
+  assert.equal(isOpenRouterZeroPrice({ prompt: null, completion: '0', request: '0' }), false);
+  assert.equal(isOpenRouterZeroPrice({ prompt: 'free', completion: '0', request: '0' }), false);
+  assert.equal(isOpenRouterZeroPrice({ prompt: '', completion: '0', request: '0' }), false, 'empty string is not an explicable zero');
+  assert.equal(isOpenRouterZeroPrice(null), false);
+  assert.equal(isOpenRouterZeroPrice('0'), false);
+});
+
+// --- Factory: validation order and prechecks --------------------------------
+
+test('factory: unknown model and bad maxRequests fail before credential read and networking', async () => {
+  for (const modelId of ['paid/model', `${ALLOWED} `, '']) {
+    const reader = fakeReader();
+    const { fetchImpl, calls } = fakeFetch([]);
+    await assert.rejects(() => makeModel({ fetchImpl, readKey: reader.read, modelId }), OpenRouterError);
+    assert.equal(reader.reads(), 0, `model ${JSON.stringify(modelId)} must fail before reading credentials`);
+    assert.equal(calls.length, 0, 'unknown model must fail before any network');
+  }
+  for (const maxRequests of [0, 101, 1.5, Number.NaN]) {
+    const reader = fakeReader();
+    const { fetchImpl, calls } = fakeFetch([]);
+    await assert.rejects(() => makeModel({ fetchImpl, readKey: reader.read, maxRequests }), OpenRouterError);
+    assert.equal(reader.reads(), 0, `maxRequests ${maxRequests} must fail before reading credentials`);
+    assert.equal(calls.length, 0);
+  }
+});
+
+test('factory: missing credential fails with zero fetch and no content in the error', async () => {
+  const { fetchImpl, calls } = fakeFetch([]);
+  const caught = await makeModel({ fetchImpl, readKey: () => { throw new Error('no such file'); } }).then(() => null, (e: unknown) => e);
+  if (!(caught instanceof Error)) throw caught ?? new Error('expected factory rejection');
+  const error = caught;
+  assert.equal(calls.length, 0, 'missing credential means no precheck and no inference');
+  assert.ok(!error.message.includes(FAKE_KEY));
+});
+
+test('credential reader: only openrouter.key is accepted, file content never leaks into errors', () => {
+  assert.equal(readOpenRouterKeyFromText(JSON.stringify({ openrouter: { key: FAKE_KEY } })), FAKE_KEY);
+  for (const bad of ['{}', '{"openrouter":{}}', '{"openrouter":{"key":""}}', '{"openrouter":{"key":42}}', 'not json']) {
+    assert.throws(() => readOpenRouterKeyFromText(bad), (e: unknown) => e instanceof Error && !String((e as Error).message).includes('FAKE-SECRET'));
+  }
+  assert.throws(() => readOpenRouterKeyFromText('{"other":{"key":"sk-proj-FAKE-SECRET-VALUE-123"}}'), (e: unknown) => !String((e as Error).message).includes('FAKE-SECRET'));
+});
+
+test('factory: key precheck gates quota before the endpoints precheck and any inference', async () => {
+  const { fetchImpl, calls } = fakeFetch([jsonResponse(quotaPayload({ remaining: 42 }))]);
+  await assert.rejects(() => makeModel({ fetchImpl }), /quota/);
+  assert.equal(calls.length, 1, 'quota failure stops after the key precheck: zero inference');
+  assert.equal(calls[0]?.url, KEY_URL);
+  assert.equal(calls[0]?.redirect, 'manual');
+  assert.equal(calls[0]?.headers.Authorization, `Bearer ${FAKE_KEY}`);
+
+  const { fetchImpl: fetch43, calls: calls43 } = fakeFetch([jsonResponse(quotaPayload({ remaining: 43 })), jsonResponse(endpointsPayload()), jsonResponse(inferencePayload(valuesFor('turn-outcome').map((v, i) => ({ value: v, probability: i === 0 ? 0.9 : 0.01 }))))]);
+  const model43 = await makeModel({ fetchImpl: fetch43 });
+  assert.ok(model43.version.includes(OPENROUTER_ADAPTER_PROTOCOL_VERSION));
+  await decideTurn(model43);
+  assert.equal(calls43.length, 3, 'remaining 43 passes the default floor (2 prechecks + 1 inference)');
+});
+
+test('factory: quota threshold scales with maxRequests (122 fails, 123 passes at 100)', async () => {
+  const low = fakeFetch([jsonResponse(quotaPayload({ remaining: 122 }))]);
+  await assert.rejects(() => makeModel({ fetchImpl: low.fetchImpl, maxRequests: 100 }), /quota/);
+  assert.equal(low.calls.length, 1);
+
+  const high = fakeFetch([jsonResponse(quotaPayload({ remaining: 123 })), jsonResponse(endpointsPayload())]);
+  const model = await makeModel({ fetchImpl: high.fetchImpl, maxRequests: 100 });
+  assert.equal(high.calls.length, 2, 'remaining 123 passes the max-config floor');
+  assert.ok(model.version.length > 0);
+});
+
+test('factory: quota field variants (free_model_daily_requests, limit-used) and untrusted rejection', async () => {
+  const freeField = fakeFetch([jsonResponse(quotaPayload({ free_model_daily_requests: 100 })), jsonResponse(endpointsPayload())]);
+  await makeModel({ fetchImpl: freeField.fetchImpl });
+  assert.equal(freeField.calls.length, 2, 'free_model_daily_requests counts as remaining');
+
+  const derived = fakeFetch([jsonResponse(quotaPayload({ limit: 100, usage: 20 })), jsonResponse(endpointsPayload())]);
+  await makeModel({ fetchImpl: derived.fetchImpl });
+  assert.equal(derived.calls.length, 2, 'limit-used counts as remaining');
+
+  for (const data of [{ limit: 10, usage: 20 }, { remaining: '500' }, {}, { remaining: -1 }]) {
+    const untrusted = fakeFetch([jsonResponse(quotaPayload(data))]);
+    await assert.rejects(() => makeModel({ fetchImpl: untrusted.fetchImpl }), /untrusted|quota/);
+    assert.equal(untrusted.calls.length, 1, `untrusted quota ${JSON.stringify(data)} stops with zero inference`);
+  }
+});
+
+test('factory: non-2xx key precheck fails closed without leaking the response body', async () => {
+  const { fetchImpl, calls } = fakeFetch([async () => new Response(`401 body with ${FAKE_KEY} inside`, { status: 401 })]);
+  const caught = await makeModel({ fetchImpl }).then(() => null, (e: unknown) => e);
+  if (!(caught instanceof Error)) throw caught ?? new Error('expected factory rejection');
+  const error = caught;
+  assert.ok(error.message.includes('401'), `status is reported: ${error.message}`);
+  assert.ok(!error.message.includes(FAKE_KEY), 'credential never appears in the error');
+  assert.ok(!error.message.includes('401 body'), 'raw response body never appears in the error');
+  assert.equal(calls.length, 1, 'no inference after an auth failure');
+});
+
+test('factory: endpoints precheck requires the exact model, exactly one endpoint, pinned provider, zero prices', async () => {
+  const rejects: Record<string, Record<string, unknown>> = {
+    'wrong model': endpointsPayload({ model: 'other/model:free' }),
+    'zero endpoints': { data: { model: ALLOWED, endpoints: [] } },
+    'two endpoints': { data: { model: ALLOWED, endpoints: [{ provider_name: PROVIDER, pricing: { prompt: '0', completion: '0', request: '0' } }, { provider_name: 'Other', pricing: { prompt: '0', completion: '0', request: '0' } }] } },
+    'nonzero input price': endpointsPayload({ endpoints: [{ provider_name: PROVIDER, pricing: { prompt: '0.01', completion: '0', request: '0' } }] }),
+    'missing output price': endpointsPayload({ endpoints: [{ provider_name: PROVIDER, pricing: { prompt: '0', request: '0' } }] }),
+    'missing provider': endpointsPayload({ endpoints: [{ pricing: { prompt: '0', completion: '0', request: '0' } }] }),
+  };
+  for (const [name, payload] of Object.entries(rejects)) {
+    const { fetchImpl, calls } = fakeFetch([jsonResponse(quotaPayload({ remaining: 500 })), jsonResponse(payload)]);
+    await assert.rejects(() => makeModel({ fetchImpl }), OpenRouterError, name);
+    assert.equal(calls.length, 2, `${name}: both prechecks happened, zero inference`);
+    assert.equal(calls[1]?.url, ENDPOINTS_URL, name);
+  }
+});
+
+// --- decide(): mapping, lockouts, spacing, budgets ---------------------------
+
+test('decide: unique threshold selects, reason is templated locally, refs stay empty', async () => {
+  const { model, calls } = await wiredModel();
+  const out = await decideTurn(model);
+  assert.equal(out.value, 'completed');
+  assert.match(out.reason, /selected completed/);
+  assert.deepEqual(out.refs, []);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2]?.url, INFERENCE_URL);
+  assert.equal(calls[2]?.method, 'POST');
+  assert.equal(calls[2]?.redirect, 'manual');
+  assert.equal(calls[2]?.headers.Authorization, `Bearer ${FAKE_KEY}`);
+  const body = JSON.parse(calls[2]?.body ?? '{}') as { model: string; questions: unknown[]; usage?: unknown };
+  assert.deepEqual(Object.keys(body).sort(), ['model', 'questions', 'state']);
+  assert.equal(body.model, ALLOWED);
+  assert.equal(body.questions.length, valuesFor('turn-outcome').length);
+});
+
+test('decide: explicit unknown is recorded as a selection, abstention is marked abstain', async () => {
+  const explicit = await wiredModel([inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v, probability: v === 'unknown' ? 0.8 : 0.1 })))]);
+  const explicitOut = await decideTurn(explicit.model);
+  assert.equal(explicitOut.value, 'unknown');
+  assert.match(explicitOut.reason, /explicit-unknown/);
+  assert.doesNotMatch(explicitOut.reason, /abstain/);
+
+  const none = await wiredModel([inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v, probability: 0.2 })))]);
+  const noneOut = await decideTurn(none.model);
+  assert.equal(noneOut.value, 'unknown');
+  assert.match(noneOut.reason, /abstain/);
+
+  const multiple = await wiredModel([inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v, probability: v === 'completed' || v === 'failed' ? 0.6 : 0.1 })))]);
+  const multipleOut = await decideTurn(multiple.model);
+  assert.equal(multipleOut.value, 'unknown');
+  assert.match(multipleOut.reason, /abstain/);
+  assert.match(multipleOut.reason, /multiple/);
+});
+
+test('decide: window judgments request stagnation values from window summaries', async () => {
+  const questions = valuesFor('progress-stagnation').map((v, i) => ({ value: v, probability: i === 2 ? 0.7 : 0.05 }));
+  const { fetchImpl, calls } = fakeFetch([
+    jsonResponse(quotaPayload({ remaining: 500 })),
+    jsonResponse(endpointsPayload()),
+    async (call) => {
+      const body = JSON.parse(call.body ?? '{}') as { questions: { value: string }[] };
+      assert.deepEqual(body.questions.map((q) => q.value), ['progress', 'stagnated', 'unknown']);
+      return new Response(JSON.stringify(inferencePayload(questions)), { status: 200 });
+    },
+  ]);
+  const model = await makeModel({ fetchImpl });
+  const out = await model.decide({ judgment: 'progress-stagnation', window: windowSummary(), allowedRefs: [], signal: new AbortController().signal });
+  assert.equal(out.value, 'unknown');
+  assert.match(out.reason, /explicit-unknown/);
+  assert.equal(calls.length, 3);
+});
+
+test('decide: model/provider mismatch, malformed questions and nonzero cost lock out all later calls', async () => {
+  const badResponses: [string, Record<string, unknown>][] = [
+    ['model mismatch', inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v, probability: 0.1 })), { model: 'other/model' })],
+    ['provider mismatch', inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v, probability: 0.1 })), { provider: 'Other' })],
+    ['cost nonzero', inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v, probability: 0.1 })), { usage: { cost: 0.001 } })],
+    ['cost missing', inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v, probability: 0.1 })), { usage: {} })],
+    ['cost as string', inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v, probability: 0.1 })), { usage: { cost: '0' } })],
+    ['missing question', inferencePayload([{ value: 'completed', probability: 0.9 }])],
+    ['duplicate value', inferencePayload(valuesFor('turn-outcome').map((v, i) => ({ value: i < 2 ? 'completed' : v, probability: 0.1 })))],
+    ['extra value', inferencePayload([...valuesFor('turn-outcome').map((v) => ({ value: v, probability: 0.1 })), { value: 'surprise', probability: 0.5 }])],
+    ['nonfinite probability', inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v, probability: Number.NaN })))],
+    ['out-of-bounds probability', inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v, probability: 1.5 })))],
+    ['probability wrong type', inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v, probability: 'high' })))],
+    ['probability missing', inferencePayload(valuesFor('turn-outcome').map((v) => ({ value: v })))],
+  ];
+  for (const [name, payload] of badResponses) {
+    const { fetchImpl, calls } = fakeFetch([jsonResponse(quotaPayload({ remaining: 500 })), jsonResponse(endpointsPayload()), jsonResponse(payload)]);
+    const model = await makeModel({ fetchImpl });
+    await assert.rejects(() => decideTurn(model), OpenRouterError, name);
+    const afterFirst = calls.length;
+    await assert.rejects(() => decideTurn(model), /locked/, name);
+    assert.equal(calls.length, afterFirst, `${name}: a locked adapter makes zero further fetches`);
+  }
+});
+
+test('decide: non-2xx statuses and network failures lock out without leaking bodies or credentials', async () => {
+  for (const status of [302, 401, 402, 403, 429, 500]) {
+    const { fetchImpl, calls } = fakeFetch([
+      jsonResponse(quotaPayload({ remaining: 500 })),
+      jsonResponse(endpointsPayload()),
+      async () => new Response(`status ${status} body ${FAKE_KEY}`, { status }),
+    ]);
+    const model = await makeModel({ fetchImpl });
+    const caught = await decideTurn(model).then(() => null, (e: unknown) => e);
+    if (!(caught instanceof Error)) throw caught ?? new Error('expected decide rejection');
+    const error = caught;
+    assert.ok(error.message.includes(String(status)), `status ${status} is reported`);
+    assert.ok(!error.message.includes(FAKE_KEY), 'credential never leaks into the error');
+    assert.ok(!error.message.includes(`status ${status} body`), 'raw response body never leaks into the error');
+    const after = calls.length;
+    await assert.rejects(() => decideTurn(model), /locked/);
+    assert.equal(calls.length, after, `status ${status}: locked, no further fetches`);
+  }
+
+  const network = fakeFetch([
+    jsonResponse(quotaPayload({ remaining: 500 })),
+    jsonResponse(endpointsPayload()),
+    async () => { throw new Error('fetch failed'); },
+  ]);
+  const netModel = await makeModel({ fetchImpl: network.fetchImpl });
+  await assert.rejects(() => decideTurn(netModel), OpenRouterError);
+  const afterNet = network.calls.length;
+  await assert.rejects(() => decideTurn(netModel), /locked/);
+  assert.equal(network.calls.length, afterNet, 'network failure locks out later calls');
+
+  const badJson = fakeFetch([
+    jsonResponse(quotaPayload({ remaining: 500 })),
+    jsonResponse(endpointsPayload()),
+    async () => new Response('{broken', { status: 200 }),
+  ]);
+  const badModel = await makeModel({ fetchImpl: badJson.fetchImpl });
+  await assert.rejects(() => decideTurn(badModel), OpenRouterError);
+  const afterJson = badJson.calls.length;
+  await assert.rejects(() => decideTurn(badModel), /locked/);
+  assert.equal(badJson.calls.length, afterJson, 'unreadable success body locks out later calls');
+});
+
+test('decide: missing summary fails without any fetch', async () => {
+  const { model, calls } = await wiredModel();
+  const before = calls.length;
+  await assert.rejects(() => model.decide({ judgment: 'turn-outcome', allowedRefs: [], signal: new AbortController().signal }), /missing summary/);
+  await assert.rejects(() => model.decide({ judgment: 'progress-stagnation', allowedRefs: [], signal: new AbortController().signal }), /missing summary/);
+  assert.equal(calls.length, before, 'a caller-shape error never spends a request');
+});
+
+test('decide: inferences are serial with at least 3.2s spacing (fake clock)', async () => {
+  const { model, clock } = await wiredModel([okOutcome(), okOutcome(), okOutcome()]);
+  await decideTurn(model);
+  assert.deepEqual(clock.sleeps, [], 'the first inference does not wait');
+  clock.advance(1000);
+  await decideTurn(model);
+  assert.deepEqual(clock.sleeps, [2200], 'the second inference waits out the remaining spacing');
+  clock.advance(3200);
+  await decideTurn(model);
+  assert.deepEqual(clock.sleeps, [2200], 'no wait when the spacing is already satisfied');
+});
+
+test('decide: abort during spacing and mid-flight abort fail cleanly and lock out', async () => {
+  const { model, calls } = await wiredModel([okOutcome()]);
+  await decideTurn(model);
+  const secondSignal = new AbortController();
+  secondSignal.abort();
+  const before = calls.length;
+  await assert.rejects(() => model.decide({ judgment: 'turn-outcome', turn: turnSummary(), allowedRefs: [], signal: secondSignal.signal }));
+  assert.equal(calls.length, before, 'aborting during spacing sends no inference');
+  await assert.rejects(() => decideTurn(model), /locked/);
+  assert.equal(calls.length, before, 'locked after an aborted spacing wait');
+
+  const hanging = fakeFetch([
+    jsonResponse(quotaPayload({ remaining: 500 })),
+    jsonResponse(endpointsPayload()),
+    async (_call, _index) => {
+      await new Promise<never>(() => {});
+      throw new Error('unreachable');
+    },
+  ]);
+  const hangModel = await makeModel({ fetchImpl: hanging.fetchImpl });
+  const hangSignal = new AbortController();
+  const pending = hangModel.decide({ judgment: 'turn-outcome', turn: turnSummary(), allowedRefs: [], signal: hangSignal.signal });
+  hangSignal.abort();
+  await assert.rejects(() => pending);
+  const afterHang = hanging.calls.length;
+  await assert.rejects(() => decideTurn(hangModel), /locked/);
+  assert.equal(hanging.calls.length, afterHang, 'locked after a mid-flight abort');
+});
+
+test('budget: maxRequests counts every inference attempt including failures; the total cap holds', async () => {
+  const budget = new OpenRouterHttpBudget(20);
+  assert.equal(budget.maxTotalHttp, 23);
+  assert.equal(budget.maxRequests, 20);
+  assert.equal(budget.reserveHttp(), true);
+  assert.equal(budget.reserveHttp(), true);
+  for (let i = 0; i < 20; i += 1) {
+    assert.equal(budget.reserveInference(), true, `inference attempt ${i + 1} fits`);
+  }
+  assert.equal(budget.reserveHttp(), true, 'one optional postcheck still fits in the total cap');
+  assert.equal(budget.reserveHttp(), false, 'the 24th total request is refused');
+  assert.equal(budget.reserveInference(), false, 'the 21st inference attempt is refused');
+
+  const { model, calls } = await wiredModel([okOutcome(), okOutcome(), okOutcome()], 2);
+  await decideTurn(model);
+  await decideTurn(model);
+  await assert.rejects(() => decideTurn(model), /budget|exhausted/);
+  assert.equal(calls.length, 4, '2 prechecks + 2 inference attempts, then no more sends');
+});
+
+test('postcheck: consumes the reserved request and honors lockout and budget', async () => {
+  const { fetchImpl, calls } = fakeFetch([
+    jsonResponse(quotaPayload({ remaining: 500 })),
+    jsonResponse(endpointsPayload()),
+    jsonResponse(quotaPayload({ remaining: 499 })),
+  ]);
+  const clock = fakeClock();
+  const model = await makeModel({ fetchImpl, clock });
+  assert.equal(await model.postcheck(), 499);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2]?.url, KEY_URL);
+  await assert.rejects(() => model.postcheck(), /single-use|already/, 'a second postcheck is refused without a fetch');
+  assert.equal(calls.length, 3);
+
+  const lockedSetup = fakeFetch([
+    jsonResponse(quotaPayload({ remaining: 500 })),
+    jsonResponse(endpointsPayload()),
+    async () => new Response('boom', { status: 500 }),
+  ]);
+  const lockedModel = await makeModel({ fetchImpl: lockedSetup.fetchImpl, clock: fakeClock() });
+  await assert.rejects(() => decideTurn(lockedModel));
+  await assert.rejects(() => lockedModel.postcheck(), /locked/);
+  assert.equal(lockedSetup.calls.length, 3, 'a locked adapter performs no postcheck fetch');
+});
+
+// --- Version pinning, replay integration, dedupe ------------------------------
+
+test('version: pins protocol, rule version, provider and canonical model in a normalized-safe form', async () => {
+  const { model } = await wiredModel();
+  assert.equal(model.version, buildOpenRouterVersion(PROVIDER, ALLOWED));
+  assert.ok(model.version.includes(OPENROUTER_ADAPTER_PROTOCOL_VERSION));
+  assert.ok(model.version.includes(OPENROUTER_RULE_VERSION));
+  assert.ok(/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(model.version));
+  assert.ok(model.version.length <= 64);
+  assert.notEqual(buildOpenRouterVersion('Other', ALLOWED), model.version, 'a different pinned provider changes the version');
+  assert.notEqual(buildOpenRouterVersion(PROVIDER, 'other/model'), model.version, 'a different canonical model changes the version');
+});
+
+test('integration: adapter drives replay with pinned version and replays dedupe with zero new fetches', async () => {
+  resetSeq();
+  const events = [
+    ev('judgment.recorded', { kind: 'task_input', text: 'fix the bug' }),
+    ev('node.started', { step: 1 }, { node_id: 'turn-1' }),
+    ev('tool.result', { name: 'write', call_id: 'c1', is_error: false, text: 'wrote hunk' }),
+    ev('node.succeeded', { output: 'patched it, done' }, { node_id: 'turn-1' }),
+  ];
+  const { root, out } = makeSnapshot(events);
+  const respond = (judgment: 'turn-outcome' | 'completion-evidence', value: string) => inferencePayload(valuesFor(judgment).map((v) => ({ value: v, probability: v === value ? 0.9 : 0.01 })));
+  const stagnation = inferencePayload(valuesFor('progress-stagnation').map((v) => ({ value: v, probability: v === 'unknown' ? 0.9 : 0.01 })));
+  const { fetchImpl, calls } = fakeFetch([
+    jsonResponse(quotaPayload({ remaining: 500 })),
+    jsonResponse(endpointsPayload()),
+    jsonResponse(respond('turn-outcome', 'completed')),
+    jsonResponse(respond('completion-evidence', 'supported')),
+    jsonResponse(stagnation),
+  ]);
+  const model = await makeModel({ fetchImpl });
+  const summary = await runReplay({ snapshotRoot: root, runId: TEST_RUN, outDir: out, model });
+  assert.equal(summary.written, 3);
+  const records = readDecisions(out);
+  assert.deepEqual(records.map((r) => r.value).sort(), ['completed', 'supported', 'unknown'].sort());
+  assert.ok(records.every((r) => r.model_version === model.version && r.refs.length === 0));
+  const afterFirst = calls.length;
+  const second = await runReplay({ snapshotRoot: root, runId: TEST_RUN, outDir: out, model });
+  assert.equal(second.written, 0);
+  assert.equal(second.duplicates, 3);
+  assert.equal(calls.length, afterFirst, 'a deduped replay makes zero new fetches');
+});
+
+// --- CLI: explicit enablement and pre-network parameter validation ------------
+
+function runCli(args: string[], home: string) {
+  return spawnSync(process.execPath, ['scripts/decision-replay.ts', ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, HOME: home },
+  });
+}
+
+function emptyHome() {
+  return mkdtempSync(join(tmpdir(), 'decision-no-auth-'));
+}
+
+test('CLI: unknown model fails with usage before any credential read', () => {
+  const home = emptyHome();
+  const { root, out } = makeSnapshot([]);
+  for (const model of ['openrouter:paid/model', 'bogus', 'openrouter:']) {
+    const result = runCli(['--snapshot-root', root, '--run', TEST_RUN, '--out', out, '--model', model], home);
+    assert.equal(result.status, 2, `${model}: usage exit`);
+    assert.match(result.stderr, /not allowed|unknown model|usage/);
+    assert.doesNotMatch(result.stderr, /auth\.json/, `${model}: no credential file is touched`);
+  }
+  assert.equal(readDecisions(out).length, 0, 'no records are written');
+});
+
+test('CLI: out-of-range --max-requests and short --timeout-ms fail before any credential read', () => {
+  const home = emptyHome();
+  const { root, out } = makeSnapshot([]);
+  const base = ['--snapshot-root', root, '--run', TEST_RUN, '--out', out, '--model', `openrouter:${ALLOWED}`];
+  for (const extra of [['--max-requests', '101'], ['--max-requests', '0'], ['--max-requests', 'abc'], ['--timeout-ms', '9999']]) {
+    const result = runCli([...base, ...extra], home);
+    assert.equal(result.status, 2, `${extra.join(' ')}: usage exit`);
+    assert.doesNotMatch(result.stderr, /auth\.json/, `${extra.join(' ')}: rejected before credential read`);
+  }
+});
+
+test('CLI: default and explicit fake paths run with no credential file present (zero credential reads)', () => {
+  resetSeq();
+  const events = [
+    ev('judgment.recorded', { kind: 'task_input', text: 'fix the bug' }),
+    ev('node.started', { step: 1 }, { node_id: 'turn-1' }),
+    ev('tool.result', { name: 'write', call_id: 'c1', is_error: false, text: 'wrote hunk' }),
+    ev('node.succeeded', { output: 'patched it, done' }, { node_id: 'turn-1' }),
+  ];
+  const { root, out } = makeSnapshot(events);
+  const home = emptyHome();
+  const plain = runCli(['--snapshot-root', root, '--run', TEST_RUN, '--out', out], home);
+  assert.equal(plain.status, 0, `default fake path runs without credentials: ${plain.stderr}`);
+  const parsed = JSON.parse(plain.stdout) as { model: string; written: number };
+  assert.equal(parsed.model, 'l0-fake-v1');
+  assert.equal(parsed.written, 3);
+
+  const { out: out2 } = makeSnapshot(events);
+  const explicit = runCli(['--snapshot-root', root, '--run', TEST_RUN, '--out', out2, '--model', 'fake'], home);
+  assert.equal(explicit.status, 0, explicit.stderr);
+  assert.equal((JSON.parse(explicit.stdout) as { model: string }).model, 'l0-fake-v1');
+});
