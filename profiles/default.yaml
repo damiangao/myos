@@ -21,7 +21,7 @@ tiers:
     provider: nexus-codex
     model: gpt-6.3-astra
     protocol: openai
-    baseUrl: https://nexusacc.itssx.com/api/codex/codex_pro
+    baseUrl: https://nexus.itssx.com/api/codex/codex_pro
     apiKeyEnv: MYOS_NEXUS_KEY
     contextWindow: 272000    # 与 sol 同分档：超过 272K 按高档计价，必须卡在档内（用户确认 astra 同为 272K 分档）
     thinking: low            # astra low 已实测与 sol low 同等正确（fix/review 两题），比 sol high 更快更省
@@ -32,7 +32,7 @@ judge:
   provider: nexus-codex
   model: gpt-6.3-astra
   protocol: openai
-  baseUrl: https://nexusacc.itssx.com/api/codex/codex_pro
+  baseUrl: https://nexus.itssx.com/api/codex/codex_pro
   apiKeyEnv: MYOS_NEXUS_KEY
   contextWindow: 272000
   thinking: low            # 与消费端共用同一模型；低档保证 judge 回复仍保持结构化与可控成本
@@ -45,7 +45,7 @@ judge_calibrate:
   provider: nexus-opus
   model: claude-opus-5-5
   protocol: anthropic
-  baseUrl: https://nexusacc.itssx.com/api/claude_code/mixed_cc_pro_max
+  baseUrl: https://nexus.itssx.com/api/claude_code/mixed_cc_pro_max
   apiKeyEnv: MYOS_NEXUS_KEY
 
 # Structured delegate role defaults. reviewer must route on its first dispatch
@@ -60,7 +60,7 @@ models:
     provider: nexus-opus
     model: claude-opus-5-5
     protocol: anthropic
-    baseUrl: https://nexusacc.itssx.com/api/claude_code/mixed_cc_pro_max
+    baseUrl: https://nexus.itssx.com/api/claude_code/mixed_cc_pro_max
     apiKeyEnv: MYOS_NEXUS_KEY
   # OpenRouter paid Muse Ember, cheapest provider (`:floor` = route by price).
   # Needs a JP/US egress: an HK exit is rejected upstream as out of region.
