@@ -4,6 +4,8 @@ export interface ImplContext {
   with: Record<string, unknown>;
   /** Tier declared by the node (strong|weak|local); falls back to recipe.harness.tier */
   tier?: string;
+  /** True when tier came from the node itself, not the recipe harness default. */
+  tierExplicit?: boolean;
   /** Runtime context: models, profile, home, cwd (needed by agent-like impls) */
   ctx?: unknown;
 }

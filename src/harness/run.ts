@@ -6,6 +6,7 @@ import type { MemoryProvider } from './memory.ts';
 import type { Event } from '../store/events.ts';
 import type { Models, ModelThinkingLevel } from '@earendil-works/pi-ai';
 import type { HarnessPolicy } from './registry.ts';
+import { wrapModelsWithRouting, createRoutingModelsRegistry, runWithRoutingScope, providerReportedCost, type RoutingBinding } from './routing.ts';
 
 export interface HarnessRunOptions {
   home: string;
@@ -23,6 +24,8 @@ export interface HarnessRunOptions {
   compaction?: { reserveTokens?: number; keepRecentTokens?: number; backgroundTokens?: number; enabled?: boolean };
   /** Project trust override (same as --approve) */
   approve?: boolean;
+  /** Routed dispatch: registers this decision for per-request quota enforcement. */
+  routing?: RoutingBinding;
 }
 
 export interface HarnessRunResult {
@@ -32,11 +35,17 @@ export interface HarnessRunResult {
   status: 'ok' | 'failed' | 'timeout' | 'aborted';
   answer: string;
   usage: unknown;
+  decision?: import('./routing.ts').RoutingDecisionMeta;
+  cost_estimated?: number;
+  cost_source?: 'provider' | 'estimated' | 'unknown';
 }
 
 export async function runInHarness(o: HarnessRunOptions): Promise<HarnessRunResult> {
+  const registry = createRoutingModelsRegistry();
+  if (o.routing) registry.bindings.push(o.routing);
+  const models = o.routing ? wrapModelsWithRouting(o.models, registry) : o.models;
   const s = await openSession({
-    home: o.home, cwd: o.cwd, model: o.model, models: o.models,
+    home: o.home, cwd: o.cwd, model: o.model, models,
     // Every one-shot run gets its own store:
     // - sharing the TUI session mixes recipe output into chat history (review #7)
     // - sharing one 'runs' store chains every `myos chat` and recipe node into an ever-growing conversation,
@@ -47,9 +56,19 @@ export async function runInHarness(o: HarnessRunOptions): Promise<HarnessRunResu
     thinkingLevel: o.thinkingLevel,
   });
   try {
-    const r = await s.ask(o.input, { onProgress: o.onProgress, memory: o.memory, signal: o.signal, timeoutMs: o.timeoutMs });
+    const ask = () => s.ask(o.input, { onProgress: o.onProgress, memory: o.memory, signal: o.signal, timeoutMs: o.timeoutMs });
+    const r = o.routing?.scopeId ? await runWithRoutingScope(o.routing.scopeId, ask) : await ask();
     const correlation_id = String((r.events.find((e) => (e as any).correlation_id) as any)?.correlation_id ?? '');
-    return { run_id: r.run_id, correlation_id, events: r.events, status: r.status, answer: r.answer, usage: r.usage };
+    const { estimateCostFromDecision } = await import('./routing.ts');
+    const estimated = o.routing ? estimateCostFromDecision(r.usage, o.routing.decision) : undefined;
+    const providerCost = providerReportedCost(r.usage);
+    const catalogTotal = (r.usage as any)?.cost?.total;
+    return {
+      run_id: r.run_id, correlation_id, events: r.events, status: r.status, answer: r.answer, usage: r.usage,
+      ...(o.routing ? { decision: o.routing.decision } : {}),
+      ...(estimated !== undefined ? { cost_estimated: estimated } : {}),
+      ...(o.routing ? { cost_source: providerCost !== undefined ? 'provider' : estimated !== undefined || typeof catalogTotal === 'number' ? 'estimated' : 'unknown' } : {}),
+    };
   } finally {
     await s.close();
   }

@@ -1,0 +1,78 @@
+# Fake Pi routing policy for offline tests and the smoke script.
+# Models a, b, c, "c:free", d and v are registered by fake-provider.ts.
+# Model v is a virtual model sharing provider fake with physical models.
+version: 1
+timezone: Asia/Shanghai
+accounts:
+  fake-main: { provider: fake }
+  alias-main: { provider: logical, providerId: alias }
+schedules:
+  offpeak:
+    timezone: UTC
+    peak:
+      weekdays: [Mon, Tue, Wed, Thu, Fri]
+      windows: ["01:00-04:00", "06:00-10:00"]
+offers:
+  fake-a:
+    provider: fake
+    account: fake-main
+    model: a
+    thinking: high
+  fake-b:
+    provider: fake
+    account: fake-main
+    model: b
+    thinking: low
+  fake-c:
+    provider: fake
+    account: fake-main
+    model: c
+    thinking: off
+  fake-free-c:
+    provider: fake
+    account: fake-main
+    model: "c:free"
+    thinking: off
+    price: { input: 0, output: 0 }
+  fake-d:
+    provider: fake
+    account: fake-main
+    model: d
+    thinking: high
+  fake-alias-a:
+    provider: logical
+    account: alias-main
+    model: a
+    thinking: high
+  fake-virtual-v:
+    provider: fake
+    account: fake-main
+    model: v
+    thinking: high
+routes:
+  code:
+    candidates:
+      - use: fake-a
+      - use: fake-b
+      - use: fake-c
+  narrate:
+    candidates:
+      - use: fake-free-c
+      - use: fake-b
+  schedule-gated:
+    candidates:
+      - use: fake-a
+        when: { schedule: offpeak }
+      - use: fake-b
+  alias-code:
+    candidates:
+      - use: fake-alias-a
+      - use: fake-b
+  nonreasoning:
+    candidates:
+      - use: fake-d
+      - use: fake-b
+  virtual-shared:
+    candidates:
+      - use: fake-virtual-v
+      - use: fake-b

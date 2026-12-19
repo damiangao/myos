@@ -28,6 +28,116 @@ function resolveTierName(profile: { tiers: Record<string, { provider: string; mo
   return profile.tiers[tier] ?? undefined;
 }
 
+/**
+ * Production delegate runtime for the interactive CLI session (exported for
+ * tests so the shipped roleless/structured validation can be exercised
+ * directly). Host modules are injected to keep CLI startup lazy; the
+ * interactive entry passes the dynamically imported delegate/routing modules.
+ */
+export function createProductionDelegateRuntime(args: {
+  profile: any;
+  models: any;
+  cwd: string;
+  tierDefaults: Record<string, { provider: string; model: string; thinking?: string }>;
+  resolveDelegateRoute: any;
+  routingMod: any;
+  resolveRoutingRoute: any;
+}): DelegateRuntime {
+  const { profile, models, cwd } = args;
+  const tierDefaults = args.tierDefaults;
+  const chatProfile = () => ({ ...profile, tiers: { ...profile.tiers, weak: tierDefaults.weak, strong: tierDefaults.strong } });
+  return {
+    models, cwd,
+    rules: undefined as string | undefined,
+    resolveTier: (want: 'weak' | 'strong') => {
+      const r = tierDefaults[want];
+      return { provider: r.provider, modelId: r.model, thinking: (r.thinking ?? 'off') as never };
+    },
+    resolveRoute: (req: DelegateRequest) => args.resolveDelegateRoute(req, {
+      profile: chatProfile(), originalProfile: profile, models,
+      routingResolve: (name: string, thinking?: string) => args.resolveRoutingRoute(profile, name, { models, thinking, claimFirstLease: true }),
+    }),
+    resolveTierRoute: (want: 'weak' | 'strong') => {
+      const routeName = profile.routing?.tierRoutes?.[want];
+      if (!routeName) return undefined;
+      const routed = args.resolveRoutingRoute(profile, routeName, { models, claimFirstLease: true });
+      if (!routed.ok || !routed.decision) return { ok: false as const, error: routed.error ?? `route ${routeName} 无法解析`, configuredRoute: true };
+      const d = routed.decision;
+      return {
+        ok: true as const, provider: (d as any).providerId ?? d.provider, modelId: d.model, thinking: d.thinking, modelName: routeName,
+        viaRoute: true, decision: args.routingMod.decisionMeta(d),
+      };
+    },
+    validateRequest: (req: DelegateRequest) => {
+      // Only structured tasks carry role validation: roleless legacy
+      // delegation (delegate({task:'x'})) must pass through to the tier
+      // path and never be rejected for a missing role. Route resolution
+      // is stubbed so no quota snapshot is read and no lease is claimed.
+      const structured = Boolean((req as any).structured || (req as any).id !== undefined || (req as any).model !== undefined || (req as any).thinking !== undefined || (req as any).route !== undefined || (req as any).deliverables !== undefined || (req as any).forbidden !== undefined);
+      if (!structured) return undefined;
+      const r = args.resolveDelegateRoute(req, {
+        profile: chatProfile(), originalProfile: profile, models,
+        routingResolve: (name: string, thinking?: string) => ({
+          ok: true, diagnostics: [],
+          decision: { status: 'selected', route: name, offer: 'static-check', provider: 'static', account: 'static', model: 'static', thinking: thinking ?? 'off', priceFactor: 1, policyRev: 'static', candidateIndex: 0, reasons: [], warnings: [] } as any,
+        }),
+      });
+      return r.ok ? undefined : r.error;
+    },
+    validateRoute: (routeName: string) => {
+      try {
+        const rt = args.routingMod.getRoutingRuntime(profile, { models });
+        return rt.policy.routes[routeName] ? undefined : `未知 route：${routeName}`;
+      } catch (e) {
+        return `路由策略加载失败（${routeName}）: ${e instanceof Error ? e.message : String(e)}`;
+      }
+    },
+    releaseRoutingLease: (decision: any) => args.routingMod.releaseFirstLeaseForDecision(profile, decision, { models }),
+    withRoutingDecision: async (decision: any, fn: () => Promise<any>, ctx?: { slotKey?: string }) => {
+      if (!decision.limit) return fn();
+      const { getRoutingRuntime, registerRoutingBinding, unregisterRoutingBinding, runWithRoutingScope } = args.routingMod;
+      const rt = getRoutingRuntime(profile, { models });
+      const scopeId = ctx?.slotKey ?? `${decision.route}:${decision.offer}:${decision.policyRev}:${process.pid}:${Date.now()}`;
+      const binding = {
+        decision, governor: rt.governor,
+        requestIdPrefix: scopeId,
+        limit: decision.limit,
+        scopeId,
+        ...(decision.firstRequestId ? { firstRequestId: decision.firstRequestId } : {}),
+      };
+      registerRoutingBinding(binding);
+      try { return await runWithRoutingScope(scopeId, fn); } finally { unregisterRoutingBinding(binding); }
+    },
+    routingPaths: {
+      policyPath: profile.routing?.policyPath ?? args.routingMod.defaultPolicyPath(),
+      statePath: profile.routing?.statePath ?? args.routingMod.defaultStatePath(),
+    },
+  } as DelegateRuntime;
+}
+
+/**
+ * Fullscreen `/routes` command (exported for tests so the shipped TUI entry
+ * can be exercised directly without driving a terminal). The interactive
+ * routes callback below delegates here, so this is the actual TUI entry.
+ */
+export async function handleRoutesCommand(profile: any, name?: string): Promise<string> {
+  const { explainRoutingRoute, formatRouteExplain, routeBindingLabels, formatFixedRoleExplain, resolveNamedExplain } = await import('./harness/routing.ts');
+  const bindings = routeBindingLabels(profile);
+  if (!name) {
+    if (!bindings.length) return '未配置 route 绑定（profile.roles.*.route / roles.*.model 固定物理模型 / routing.tierRoutes 均为空）';
+    return 'route 绑定：\n' + bindings.join('\n') + '\n用法：/routes <name|policy:<name>> 解释单个 route 或固定角色（裸名优先固定角色，policy: 限定策略 route）';
+  }
+  const target = resolveNamedExplain(profile, name, { entry: 'tui' });
+  if (target.kind === 'fixed-role') {
+    const fixedText = formatFixedRoleExplain(profile, target.name);
+    if (fixedText) return fixedText;
+  }
+  if (target.kind === 'unconfigured') return '未配置 route 绑定（profile.roles.*.route / roles.*.model 固定物理模型 / routing.tierRoutes 均为空）';
+  const routeName = target.name;
+  const { result, policy, candidates, health } = explainRoutingRoute(profile, routeName);
+  return formatRouteExplain({ route: routeName, result, policy, candidates, health, credentialsChecked: false });
+}
+
 export function home(): string {
   return process.env.MYOS_HOME ?? join(process.env.HOME ?? '.', '.myos');
 }
@@ -225,6 +335,7 @@ function usage(out: NodeJS.WritableStream = process.stderr): void {
   myos coverage [--days N]       覆盖率（MYOS 活跃时长 / 总活跃时长）
   myos otel check                发一个探针 trace 并打印 traceId（验证观测是否真的通）
   myos otel status               只看是否已配置（不打印密钥）
+  myos route explain <name|policy:<name>> [--at <ISO>] [--profile <path>]  只读解释 route 或固定角色选择（裸名优先固定角色，policy: 限定策略 route）
   myos chat "<message>" [--driver pi-cli] [--dir <path>] [--tools a,b] [--home <dir>]
   myos [-c | --continue]       继续当前会话；默认每次打开都是新会话（显式 --new 同理）
   myos --resume <id>           恢复某个会话（id 或唯一前缀）
@@ -522,11 +633,50 @@ export async function main(argv: string[]): Promise<number> {
     return 0;
   }
 
+  if (cmd === 'route') {
+    const sub = rest[0];
+    const name = rest[1];
+    if (sub !== 'explain' || !name || name.startsWith('-')) { process.stderr.write('用法：myos route explain <name|policy:<name>> [--at <ISO>]\n'); return 2; }
+    const atRaw = flag('--at');
+    const at = atRaw ? new Date(atRaw) : new Date();
+    if (atRaw && Number.isNaN(at.getTime())) { process.stderr.write(`--at 不是有效的 ISO 时间：${atRaw}\n`); return 5; }
+    try {
+      const [{ loadProfile }, { explainRoutingRoute, formatRouteExplain, formatFixedRoleExplain, resolveNamedExplain }] = await Promise.all([
+        import('./harness/profile.ts'), import('./harness/routing.ts'),
+      ]);
+      const profile = loadProfile(flag('--profile') ?? defaultProfilePath());
+      // Shared named query with TUI (see resolveNamedExplain): an explicit
+      // policy:<name> query always reaches the read-only policy explain, a
+      // bare name prefers a fixed role first, and an ordinary bare name with
+      // no explicit binding keeps the old unconfigured exit.
+      const target = resolveNamedExplain(profile, name, { entry: 'cli' });
+      if (target.kind === 'fixed-role') {
+        const fixedText = formatFixedRoleExplain(profile, target.name);
+        if (fixedText) {
+          process.stdout.write(fixedText + '\n');
+          return 0;
+        }
+      }
+      const routeName = target.name;
+      if (target.kind === 'unconfigured') {
+        process.stdout.write(`route ${routeName}：未配置路由绑定（profile 没有 roles.*.route / roles.*.model 固定物理模型 / tierRoutes / routing.policyPath）\n`);
+        return 3;
+      }
+      const { result, policy, candidates, health } = explainRoutingRoute(profile, routeName, { at });
+      process.stdout.write(formatRouteExplain({ route: routeName, result, policy, at, candidates, health, credentialsChecked: false }) + '\n');
+      return result.ok ? 0 : 1;
+    } catch (e) {
+      process.stderr.write(`route explain 失败：${e instanceof Error ? e.message : String(e)}\n`);
+      return 3;
+    }
+  }
+
   if (!cmd) {
-    const [{ startChatTui }, { openSession }, profileMod, { buildModels, explainUnavailable }, { OpenVikingMemory }, homeMod, { getSupportedThinkingLevels, clampThinkingLevel }, { modelLabel }, { resolveDelegateRoute }] = await Promise.all([
+    const [{ startChatTui }, { openSession }, profileMod, { buildModels, explainUnavailable }, { OpenVikingMemory }, homeMod, { getSupportedThinkingLevels, clampThinkingLevel }, { modelLabel }, { resolveDelegateRoute }, routingMod, { resolveRoutingRoute }] = await Promise.all([
       import('./tui/chat.ts'), import('./harness/session.ts'), import('./harness/profile.ts'),
       import('./harness/models.ts'), import('./harness/memory.ts'), import('./harness/home.ts'),
       import('@earendil-works/pi-ai'), import('./tui/interaction.ts'), import('./harness/delegate.ts'),
+      import('./harness/routing.ts'), import('./harness/routing.ts'),
     ]);
     const profile = profileMod.loadProfile(flag('--profile') ?? defaultProfilePath());
     // User-level tier overrides (~/.myos/tiers.yaml). Test isolation comes from
@@ -578,14 +728,8 @@ export async function main(argv: string[]): Promise<number> {
       weak: tierDefaults.weak, strong: tierDefaults.strong,
     } });
     // Delegate runtime: weak by default, children inherit the project rules, no memory recall
-    const delegateRuntime = () => ({
-      models, cwd,
-      rules: undefined as string | undefined,
-      resolveTier: (want: 'weak' | 'strong') => {
-        const r = tierDefaults[want];
-        return { provider: r.provider, modelId: r.model, thinking: (r.thinking ?? 'off') as never };
-      },
-      resolveRoute: (req: DelegateRequest) => resolveDelegateRoute(req, { profile: chatProfile(), models }),
+    const delegateRuntime = () => createProductionDelegateRuntime({
+      profile, models, cwd, tierDefaults: tierDefaults as any, resolveDelegateRoute, routingMod, resolveRoutingRoute,
     });
     const sessionOptions: Parameters<typeof openSession>[0] = {
       home: projHome, cwd, models,
@@ -888,6 +1032,10 @@ export async function main(argv: string[]): Promise<number> {
         writeFileSync(target, `# 会话 ${session.id}\n\n上下文 ${s.contextTokens == null ? '未知' : `${s.contextTokens} tok`} · 累计 $${s.cost.toFixed(4)}\n\n${body}\n`);
         return `已导出 ${target}`;
       },
+      // Read-only: explainRoutingRoute never opens the ledger or reads credentials.
+      // Delegates to handleRoutesCommand so the fullscreen entry and the
+      // tested entry are the same code path.
+      routes: async (name?: string) => handleRoutesCommand(profile, name),
       model: async (name?: string) => {
         if (!name) {
           const rows = profileMod.listModelNames(chatProfile()).map((x) => `  ${x.name.padEnd(16)} ${x.ref.provider}/${x.ref.model}  (${x.kind})`);

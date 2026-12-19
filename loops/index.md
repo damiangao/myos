@@ -54,3 +54,7 @@
 | 0244 | 新进程自动加载私有 otel.env（白名单/0600/不混用） | closed | 0 | +3 | ~1h |
 | 0245 | 默认 reviewer 首次派发路由到 weak | closed | 0 | 0 | ~20min |
 | 0246 | Decision L0 离线决策观察器（只读回放三判） | closed | 0 | 0 | ~1h |
+| 0248 | 灵活模型路由：运行时证明与 Phase 1（Cards 0-6） | closed | 0 | 0 | ~5h |
+| 0249 | Pi 独立可选模型路由扩展（route/<name>、429 一次回退、本地冷却、免费同意） | green | 0 | +31 | ~2h |
+| 0250 | 固定评审物理模型路由（reviewer/review 固定 Astra high、弱档遮蔽、不可用 fail-closed） | green | 0 | 0 | ~1h |
+| 0251 | 路由具名查询契约（仅 policyPath 时 CLI/TUI 裸名与 policy: 一致可查） | green | 0 | 0 | ~1h |
