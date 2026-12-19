@@ -56,7 +56,7 @@ export async function runRecipe(
 
     const t0 = Date.now();
     try {
-      const out = await impl.run({ state, with: withResolved, tier: node.tier ?? (recipe.harness.tier as string | undefined), ctx: opts.runtime });
+      const out = await impl.run({ state, with: withResolved, tier: node.tier ?? (recipe.harness.tier as string | undefined), tierExplicit: node.tier !== undefined, ctx: opts.runtime });
       calls += 1;
       // Contract: a single-output impl returns { out }; a multi-output impl returns keys matching `outputs`
       const mapped: Record<string, unknown> =

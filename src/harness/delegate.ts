@@ -13,11 +13,12 @@ import { AssistantEntry, UsageDoc } from '@earendil-works/pi-durable';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { calculateCost, getSupportedThinkingLevels, type Models } from '@earendil-works/pi-ai';
 import {
-  resolveConfiguredModel, THINKING_LEVELS,
+  isPhysicalModelName, resolveConfiguredModel, THINKING_LEVELS,
   type ModelRef, type Profile, type ThinkingLevelName,
 } from './profile.ts';
 import { delegateCallTaskMeta, delegateSlotId, type TaskProgress, type TaskTerminal } from './stream.ts';
 import { withDelegateChildIdentity } from './delegate-identity.ts';
+import { estimateCostFromDecision, providerReportedCost, selectRoutePriority } from './routing.ts';
 import {
   BACKGROUND_DELEGATE_TASK_NAME, BackgroundDelegateTask, BackgroundJobDoc, backgroundJobIdFor,
   appendBackgroundHandoff, assistantAnswerProblem, backgroundQuestionKey, DelegateQuestionAnswer,
@@ -47,6 +48,8 @@ export interface DelegateRequest {
   model?: string;
   /** Per-item thinking level (overrides the role default). */
   thinking?: string;
+  /** Per-item route binding (policy route name); an explicit model still wins. */
+  route?: string;
   /** True for structured items; legacy string tasks leave this unset. */
   structured?: boolean;
   /** Hand the item to a durable background task and return its stable id immediately. */
@@ -73,6 +76,14 @@ export interface DelegateOutcome {
   conversation_id?: string;
   usage?: unknown;
   cost?: number;
+  /** Estimated cost from routing decision pricing; provider-reported cost stays in `cost`. */
+  cost_estimated?: number;
+  /** `provider` when cost came from the provider, `estimated` from decision pricing, `unknown` when neither is known. */
+  cost_source?: 'provider' | 'estimated' | 'unknown';
+  /** Sanitized routing decision metadata, when the child was routed. */
+  decision?: import('./routing.ts').RoutingDecisionMeta;
+  /** Non-fatal routing diagnostics (e.g. shadowed-route). */
+  diagnostics?: string[];
   /** Background handoff identity; set only when status is 'background'. */
   background?: boolean;
   background_job_id?: string;
@@ -85,11 +96,17 @@ export interface DelegateResolvedRoute {
   thinking?: string;
   modelName?: string;
   prompt?: string;
+  /** True when this resolution came from a routing policy route. */
+  viaRoute?: boolean;
+  /** Sanitized routing decision metadata, when routed. */
+  decision?: import('./routing.ts').RoutingDecisionMeta;
+  /** Non-fatal routing diagnostics (e.g. shadowed-route). */
+  diagnostics?: string[];
 }
 
 export type DelegateRouteResolution =
   | ({ ok: true } & DelegateResolvedRoute)
-  | { ok: false; error: string };
+  | { ok: false; error: string; /** True when a configured route failed: callers must fail closed, never fall back to static. */ configuredRoute?: boolean; /** True when the selected fixed physical role binding failed: shorthand callers must fail closed, never fall back to a tier. */ fixedRole?: boolean };
 
 export interface DelegateRuntime {
   /** Models used for the child (same registry as the parent) */
@@ -99,7 +116,19 @@ export interface DelegateRuntime {
   resolveTier: (tier: DelegateTier) => { provider: string; modelId: string; thinking?: string } | undefined;
   /** Resolve one structured item's role defaults and explicit model/thinking override */
   resolveRoute?: (req: DelegateRequest) => DelegateRouteResolution;
+  /** Resolve a tier's configured route, when any (checked after role routes). */
+  resolveTierRoute?: (tier: DelegateTier) => DelegateRouteResolution | undefined;
   rules?: string;
+  /** Host routing hooks (Card 5): register a routed decision for per-request quota enforcement while its child runs. */
+  withRoutingDecision?: (decision: import('./routing.ts').RoutingDecisionMeta, fn: () => Promise<any>, ctx?: { slotKey?: string }) => Promise<any>;
+  /** Policy/ledger paths for routed background dispatch (reconstructed by the background task). */
+  routingPaths?: { policyPath?: string; statePath?: string };
+  /** Static route-existence check for preflight (no dynamic quota). */
+  validateRoute?: (routeName: string) => string | undefined;
+  /** Static per-request validation for preflight (role/model config, no quota/lease). */
+  validateRequest?: (req: DelegateRequest) => string | undefined;
+  /** Release a claimed first-request lease when durable commit fails. */
+  releaseRoutingLease?: (decision: import('./routing.ts').RoutingDecisionMeta | undefined) => void;
 }
 
 /** Built-in role prompts, still usable by legacy delegate role strings. */
@@ -347,6 +376,8 @@ export interface DelegateSlotBinding {
   route: string;
   /** Digest of the original task fields plus resolved route, for replay verification. */
   fingerprint: string;
+  /** Original routing decision, reused verbatim on replay (never re-resolved). */
+  decision?: import('./routing.ts').RoutingDecisionMeta;
   id?: string | null;
   role?: string | null;
   model?: string | null;
@@ -396,6 +427,8 @@ export function outcomeMeta(req: DelegateRequest, ref: DelegateResolvedRoute | u
     thinking: ref?.thinking ?? 'off',
     requested_model: label,
     ...(ref?.modelName ? { model_name: ref.modelName } : {}),
+    ...(ref?.decision ? { decision: ref.decision } : {}),
+    ...(ref?.diagnostics?.length ? { diagnostics: [...ref.diagnostics] } : {}),
   };
 }
 
@@ -407,24 +440,50 @@ export function outcomeMeta(req: DelegateRequest, ref: DelegateResolvedRoute | u
  */
 export function delegateSlotKey(parentRequestId: string, callId: string, req: DelegateRequest, index: number): string {
   const background = req.background === true ? true : null;
+  // Argument identity includes the requested route only when present:
+  // changing only req.route derives a different key (and fails replay
+  // verification) even when the new route resolves to the same physical
+  // model, while a request without a route keeps its pre-routing slot
+  // identity byte-for-byte so existing bindings remain replayable.
+  const hasRoute = req.route !== undefined && req.route !== null;
   const payload = isStructuredRequest(req)
-    ? [req.task, req.tier ?? null, req.tierExplicit ?? null, req.role ?? null, req.id ?? null, req.deliverables ?? null, req.forbidden ?? null, req.model ?? null, req.thinking ?? null, background]
-    : [req.task, req.tier ?? 'weak', req.tierExplicit ?? null, req.role ?? null, background];
+    ? [req.task, req.tier ?? null, req.tierExplicit ?? null, req.role ?? null, req.id ?? null, req.deliverables ?? null, req.forbidden ?? null, req.model ?? null, req.thinking ?? null, ...(hasRoute ? [req.route] : []), background]
+    : [req.task, req.tier ?? 'weak', req.tierExplicit ?? null, req.role ?? null, ...(hasRoute ? [req.route] : []), background];
   const digest = createHash('sha256')
     .update(JSON.stringify(payload))
     .digest('hex');
   return `delegate:${parentRequestId}:${callId}:${index}:${digest}`;
 }
 
+/** Alternate slot key used by an interim format that always included the
+ * route slot (even when null). Replay lookup tries it when the primary
+ * (legacy-preserving) key finds no binding, so bindings written by that
+ * format are still found and verified instead of minting a second child. */
+export function delegateSlotKeyAlternate(parentRequestId: string, callId: string, req: DelegateRequest, index: number): string | undefined {
+  if (req.route !== undefined && req.route !== null) return undefined;
+  const background = req.background === true ? true : null;
+  const payload = isStructuredRequest(req)
+    ? [req.task, req.tier ?? null, req.tierExplicit ?? null, req.role ?? null, req.id ?? null, req.deliverables ?? null, req.forbidden ?? null, req.model ?? null, req.thinking ?? null, null, background]
+    : [req.task, req.tier ?? 'weak', req.tierExplicit ?? null, req.role ?? null, null, background];
+  const digest = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+  return `delegate:${parentRequestId}:${callId}:${index}:${digest}`;
+}
+
 export function isStructuredRequest(req: DelegateRequest): boolean {
-  return Boolean(req.structured || req.id !== undefined || req.model !== undefined || req.thinking !== undefined || req.deliverables !== undefined || req.forbidden !== undefined);
+  return Boolean(req.structured || req.id !== undefined || req.model !== undefined || req.thinking !== undefined || req.route !== undefined || req.deliverables !== undefined || req.forbidden !== undefined);
 }
 
 /** Route one structured item from its role default and explicit model/thinking overrides. */
 export function resolveDelegateRoute(
-  req: Pick<DelegateRequest, 'role' | 'model' | 'thinking'>,
-  ctx: { profile: Profile; models?: Models; tiers?: Partial<Record<'weak' | 'strong' | 'local', ModelRef | null>> },
+  req: Pick<DelegateRequest, 'role' | 'model' | 'thinking'> & Partial<Pick<DelegateRequest, 'tier' | 'tierExplicit' | 'route'>>,
+  ctx: {
+    profile: Profile; originalProfile?: Profile; models?: Models; tiers?: Partial<Record<'weak' | 'strong' | 'local', ModelRef | null>>;
+    routingResolve?: (routeName: string, thinking?: string) => import('./routing.ts').RoutingResolveResult;
+    credentialAvailable?: (account: string, provider: string) => boolean;
+    now?: () => number;
+  },
 ): DelegateRouteResolution {
+  const originalProfile = ctx.originalProfile ?? ctx.profile;
   const profile: Profile = ctx.tiers
     ? { ...ctx.profile, tiers: { ...ctx.profile.tiers, ...ctx.tiers } as Profile['tiers'] }
     : ctx.profile;
@@ -432,32 +491,95 @@ export function resolveDelegateRoute(
   if (!role) return { ok: false, error: '结构化任务缺少 role' };
   const roleDef = profile.roles?.[role];
   const builtin = ROLE_PROMPTS[role];
-  if (!roleDef && !builtin) return { ok: false, error: `未知角色：${role}` };
+  if (!roleDef && !builtin && !req.route?.trim()) return { ok: false, error: `未知角色：${role}` };
   const explicitModel = req.model?.trim();
   const roleModel = roleDef?.model?.trim();
-  const modelName = explicitModel || roleModel;
-  if (!modelName) return { ok: false, error: `角色 ${role} 未配置默认模型，任务也未指定 model` };
-  const configured = resolveConfiguredModel(profile, modelName);
-  if (!configured) return { ok: false, error: `未配置的模型：${modelName}（角色 ${role}）` };
+  const tierName = req.tier as 'weak' | 'strong' | 'local' | undefined;
+  const tierExplicit = !!(tierName && (req.tierExplicit ?? req.tier !== undefined));
+  const tierRouteForTier = tierName ? profile.routing?.tierRoutes?.[tierName] : undefined;
+  const perTaskRoute = req.route?.trim() || undefined;
+  const roleRoute = roleDef?.route?.trim() || undefined;
+  // Single spending-boundary precedence (routing.selectRoutePriority):
+  // explicit model > explicit tier (tierRoute or static, never role/recipe
+  // route) > per-task route > physical role model > role route >
+  // tierRoute > static. A role route shadowed by its own concrete model
+  // is never resolved.
+  const roleModelPhysical = Boolean(roleModel && isPhysicalModelName(profile, roleModel));
+  const priority = selectRoutePriority({
+    explicitModel, tier: tierName, tierExplicit,
+    perTaskRoute, roleRoute, tierRoute: tierRouteForTier, roleModel, roleModelPhysical,
+  });
+  // Fixed-role failures must fail closed on every caller path: only when
+  // the physical role model is the selected source (no explicit override).
+  const fixedRole = Boolean(roleModelPhysical && !explicitModel && !tierExplicit && priority.kind === 'role-model-static');
+  const fail = (error: string): DelegateRouteResolution => ({ ok: false, error, ...(fixedRole ? { fixedRole: true } : {}) });
+  const routeName = priority.routeName;
+  const diagnostics: string[] = [];
+  if (priority.kind === 'explicit-model' && priority.shadowedRoutes.length) {
+    diagnostics.push(`shadowed-route: explicit model ${explicitModel} wins over route ${priority.shadowedRoutes.join(',')}`);
+  } else if (priority.kind === 'role-model-static' && priority.shadowedRoutes.length) {
+    diagnostics.push(`shadowed-route: role ${role} concrete model ${roleModel} wins over route ${priority.shadowedRoutes.join(',')}`);
+  } else if ((priority.kind === 'explicit-tier-route' || priority.kind === 'explicit-tier-static') && priority.shadowedRoutes.length) {
+    diagnostics.push(`shadowed-route: explicit tier wins over route ${priority.shadowedRoutes.join(',')}`);
+  }
+  if (routeName) {
+    let routed: import('./routing.ts').RoutingResolveResult;
+    if (ctx.routingResolve) routed = ctx.routingResolve(routeName, req.thinking?.trim() || undefined);
+    else {
+      // Imported lazily to keep this module's static surface unchanged for
+      // profiles without routing; the adapter itself stays side-effect free
+      // until a route is actually bound.
+      const routing = (globalThis as any).__myosRoutingForTest as typeof import('./routing.ts') | undefined;
+      routed = routing
+        ? routing.resolveRoutingRoute(profile, routeName, { models: ctx.models, credentialAvailable: ctx.credentialAvailable, now: ctx.now, thinking: req.thinking?.trim() || undefined })
+        : { ok: false, error: `route ${routeName} 无法解析：尚未接入路由运行时`, diagnostics: [] };
+    }
+    if (!routed.ok || !routed.decision) return { ok: false, error: routed.error ?? `route ${routeName} 无法解析`, configuredRoute: true };
+    const d = routed.decision;
+    const physicalProvider = (d as any).providerId ?? d.provider;
+    return {
+      ok: true, provider: physicalProvider, modelId: d.model, thinking: d.thinking, modelName: routeName,
+      viaRoute: true, decision: { route: d.route, offer: d.offer, provider: d.provider, ...((d as any).providerId ? { providerId: (d as any).providerId } : {}), account: d.account, model: d.model, thinking: d.thinking, ...(d.price ? { price: d.price } : {}), priceFactor: d.priceFactor, policyRev: d.policyRev, ...(d.limit ? { limit: d.limit } : {}), ...((d as any).firstRequestId ? { firstRequestId: (d as any).firstRequestId } : {}), reasons: d.reasons.map((r) => `${r.code}: ${r.message}`) },
+      // Routed roles keep their custom instructions exactly like static
+      // resolution does (childPrompts consumes route.prompt).
+      ...(roleDef?.prompt?.trim() ? { prompt: roleDef.prompt.trim() } : {}),
+      diagnostics: [...diagnostics, ...routed.diagnostics],
+    };
+  }
+  // Explicit tier with no tierRoute, or a shadowed role, resolves to the
+  // static concrete tier/model below (never to the role route).
+  const modelName = explicitModel || (tierExplicit && tierName ? tierName : undefined) || roleModel || (tierName ? tierName : undefined);
+  if (!modelName) return fail(`角色 ${role} 未配置默认模型，任务也未指定 model`);
+  // Direct physical names resolve against the original registration set so
+  // a tier override cannot unregister a fixed role whose physical model
+  // was only registered via the original tier. Tier aliases and named
+  // aliases keep using the effective profile so an override moves them.
+  const lookupProfile = isPhysicalModelName(profile, modelName) ? originalProfile : profile;
+  const configured = resolveConfiguredModel(lookupProfile, modelName);
+  if (!configured) return fail(`未配置的模型：${modelName}（角色 ${role}）`);
   const ref = configured.ref;
   const explicitThinking = req.thinking?.trim();
   const roleThinking = roleDef?.thinking?.trim();
+  // An explicit static tier keeps its own tier thinking: a fixed role's
+  // thinking (e.g. high) must not leak into an explicit weak/strong pick.
+  // A legal manual thinking level still wins over both.
+  const tierStatic = Boolean(tierExplicit && tierName && !explicitModel);
   const preferred = explicitThinking
-    || (explicitModel ? (ref.thinking ?? 'off') : (roleThinking ?? ref.thinking ?? 'off'));
+    || ((explicitModel || tierStatic) ? (ref.thinking ?? 'off') : (roleThinking ?? ref.thinking ?? 'off'));
   if (!THINKING_LEVELS.includes(preferred as ThinkingLevelName)) {
-    return { ok: false, error: `思考档位无效：${preferred}（可用：${THINKING_LEVELS.join(' / ')}）` };
+    return fail(`思考档位无效：${preferred}（可用：${THINKING_LEVELS.join(' / ')}）`);
   }
   const declared = ref.thinkingLevels?.length ? new Set<string>(ref.thinkingLevels) : undefined;
   if (declared && !declared.has(preferred)) {
-    return { ok: false, error: `思考档位 ${preferred} 不受模型 ${ref.provider}/${ref.model} 支持（可用：${[...declared].join(' / ')}）` };
+    return fail(`思考档位 ${preferred} 不受模型 ${ref.provider}/${ref.model} 支持（可用：${[...declared].join(' / ')}）`);
   }
   if (ctx.models) {
     const active = ctx.models.getModel(ref.provider, ref.model);
-    if (!active) return { ok: false, error: `模型不可用：${ref.provider}/${ref.model}` };
+    if (!active) return fail(`模型不可用：${ref.provider}/${ref.model}`);
     // Non-reasoning models support only `off`; never accept an unsupported level.
     const levels = getSupportedThinkingLevels(active);
     if (levels.length && !levels.includes(preferred as any)) {
-      return { ok: false, error: `思考档位 ${preferred} 不受模型 ${ref.provider}/${ref.model} 支持（可用：${levels.join(' / ')}）` };
+      return fail(`思考档位 ${preferred} 不受模型 ${ref.provider}/${ref.model} 支持（可用：${levels.join(' / ')}）`);
     }
   }
   return {
@@ -467,6 +589,7 @@ export function resolveDelegateRoute(
     thinking: preferred,
     modelName: configured.name,
     ...(roleDef?.prompt?.trim() ? { prompt: roleDef.prompt.trim() } : {}),
+    ...(diagnostics.length ? { diagnostics } : {}),
   };
 }
 
@@ -477,6 +600,8 @@ export interface DelegatePlan {
   structured: boolean;
   id: string;
   ref?: DelegateResolvedRoute;
+  decision?: import('./routing.ts').RoutingDecisionMeta;
+  diagnostics?: string[];
   routeLabel?: string;
   fingerprint: string;
   slotKey?: string;
@@ -492,6 +617,23 @@ export interface DelegatePlanResult {
   errors: string[];
 }
 
+function delegateFingerprintLegacy(req: DelegateRequest, ref: DelegateResolvedRoute): string {
+  return createHash('sha256').update(JSON.stringify({
+    task: req.task,
+    tier: req.tier ?? null,
+    tierExplicit: req.tierExplicit ?? null,
+    role: req.role ?? null,
+    id: req.id ?? null,
+    deliverables: req.deliverables ?? null,
+    forbidden: req.forbidden ?? null,
+    model: req.model ?? null,
+    thinking: req.thinking ?? null,
+    requestedRoute: req.route ?? null,
+    background: req.background === true,
+    route: `${ref.provider}/${ref.modelId}@${ref.thinking ?? 'off'}`,
+  })).digest('hex');
+}
+
 function delegateFingerprint(req: DelegateRequest, ref: DelegateResolvedRoute): string {
   return createHash('sha256').update(JSON.stringify({
     task: req.task,
@@ -503,13 +645,24 @@ function delegateFingerprint(req: DelegateRequest, ref: DelegateResolvedRoute): 
     forbidden: req.forbidden ?? null,
     model: req.model ?? null,
     thinking: req.thinking ?? null,
+    // Requested route is part of argument identity only when present: a
+    // changed route that resolves to the same physical model still fails
+    // replay verification, while routeless requests keep their legacy
+    // fingerprint so old bindings verify unchanged.
+    ...(req.route !== undefined && req.route !== null ? { requestedRoute: req.route } : {}),
     background: req.background === true,
     route: `${ref.provider}/${ref.modelId}@${ref.thinking ?? 'off'}`,
   })).digest('hex');
 }
 
-/** Resolve every request's concrete route/slot identity before any durable write. */
-export function planDelegateRequests(requests: DelegateRequest[], rt: DelegateRuntime): DelegatePlanResult {
+/** Resolve every request's concrete route/slot identity before any durable write.
+ * `reuse` supplies the original routed resolution for replayed slots: a
+ * replay must reuse the stored decision even if time/quota/policy changed. */
+export function planDelegateRequests(
+  requests: DelegateRequest[],
+  rt: DelegateRuntime,
+  opts?: { reuse?: (req: DelegateRequest, index: number) => DelegateResolvedRoute | undefined },
+): DelegatePlanResult {
   const errors: string[] = [];
   // Final ids include synthesized slot labels: a custom id equal to a
   // legacy string task's slot label is a duplicate, not a second task.
@@ -526,13 +679,16 @@ export function planDelegateRequests(requests: DelegateRequest[], rt: DelegateRu
       else if (/\s/.test(rawId) || rawId.length > MAX_ID_CHARS) error = `任务 ID 无效：${rawId}`;
       else if (seenFinalIds.has(rawId)) error = `重复的任务 ID：${rawId}`;
       else seenFinalIds.add(rawId);
-      if (!error) {
+      const reused = !error ? opts?.reuse?.(req, index) : undefined;
+      if (!error && reused) {
+        ref = reused;
+      } else if (!error) {
         if (!rt || typeof rt.resolveRoute !== 'function') {
           error = `结构化任务 ${id} 无法路由：当前运行时未配置角色路由`;
         } else {
           const resolved = rt.resolveRoute(req);
           if (!resolved) error = `结构化任务 ${id} 无法路由`;
-          else if (resolved.ok) ref = { provider: resolved.provider, modelId: resolved.modelId, thinking: resolved.thinking ?? 'off', modelName: resolved.modelName, prompt: resolved.prompt };
+          else if (resolved.ok) ref = { provider: resolved.provider, modelId: resolved.modelId, thinking: resolved.thinking ?? 'off', modelName: resolved.modelName, prompt: resolved.prompt, viaRoute: resolved.viaRoute, decision: resolved.decision, diagnostics: resolved.diagnostics };
           else error = resolved.error;
         }
       }
@@ -551,15 +707,33 @@ export function planDelegateRequests(requests: DelegateRequest[], rt: DelegateRu
       // missing/unconfigured role default (or a runtime without route
       // resolution) safely falls back to the legacy tier route instead of
       // failing the task.
-      if (!error && !explicitTier && req.role?.trim() && rt && typeof rt.resolveRoute === 'function') {
+      const reusedLegacy = !error ? opts?.reuse?.(req, index) : undefined;
+      if (!error && reusedLegacy) {
+        ref = reusedLegacy;
+        roleRouted = true;
+      } else if (!error && req.role?.trim() && rt && typeof rt.resolveRoute === 'function') {
         const resolvedRoute = rt.resolveRoute(req);
-        if (resolvedRoute?.ok) {
-          ref = { provider: resolvedRoute.provider, modelId: resolvedRoute.modelId, thinking: resolvedRoute.thinking ?? 'off', modelName: resolvedRoute.modelName, prompt: resolvedRoute.prompt };
+        // An explicit tier keeps winning over role defaults, but a tier
+        // route configured for that tier is honored (viaRoute).
+        if (resolvedRoute?.ok && (!explicitTier || resolvedRoute.viaRoute)) {
+          ref = { provider: resolvedRoute.provider, modelId: resolvedRoute.modelId, thinking: resolvedRoute.thinking ?? 'off', modelName: resolvedRoute.modelName, prompt: resolvedRoute.prompt, viaRoute: resolvedRoute.viaRoute, decision: resolvedRoute.decision, diagnostics: resolvedRoute.diagnostics };
           roleRouted = true;
-        } else if (req.model?.trim() || req.thinking?.trim()) {
+        } else if (resolvedRoute && !resolvedRoute.ok && ((resolvedRoute as any).configuredRoute || ((resolvedRoute as any).fixedRole && !explicitTier))) {
+          // A configured route or fixed physical role that is unavailable
+          // fails closed: never silently fall back to the static tier route.
+          // An explicit tier above already wins, so it may still use the tier.
+          error = (resolvedRoute as any).error ?? `任务 ${id} 无法路由`;
+        } else if (!explicitTier && (req.model?.trim() || req.thinking?.trim())) {
           // An explicit model/thinking override that cannot be honored
           // must fail, never silently fall back to the tier route.
-          error = resolvedRoute?.error ?? `任务 ${id} 无法路由`;
+          error = (resolvedRoute as any)?.error ?? `任务 ${id} 无法路由`;
+        }
+      }
+      if (!error && !ref && rt && typeof rt.resolveTierRoute === 'function') {
+        const tierRouted = rt.resolveTierRoute(tier);
+        if (tierRouted) {
+          if (tierRouted.ok) ref = { provider: tierRouted.provider, modelId: tierRouted.modelId, thinking: tierRouted.thinking ?? 'off', modelName: tierRouted.modelName, viaRoute: tierRouted.viaRoute, decision: tierRouted.decision, diagnostics: tierRouted.diagnostics };
+          else error = tierRouted.error;
         }
       }
       if (!error && !ref) {
@@ -576,6 +750,8 @@ export function planDelegateRequests(requests: DelegateRequest[], rt: DelegateRu
     return {
       req: { ...req, id: structured ? req.id : undefined },
       index, tier, structured, id, ref, background: req.background === true,
+      ...(ref?.decision ? { decision: ref.decision } : {}),
+      ...(ref?.diagnostics?.length ? { diagnostics: ref.diagnostics } : {}),
       ...(ref ? { routeLabel: `${ref.provider}/${ref.modelId}@${ref.thinking ?? 'off'}`, fingerprint: delegateFingerprint(req, ref) } : { fingerprint: '' }),
       ...(error ? { error } : {}),
     };
@@ -584,19 +760,65 @@ export function planDelegateRequests(requests: DelegateRequest[], rt: DelegateRu
   return { plans, errors };
 }
 
-/** Validate structured requests (ids, fields, configured routes) before any child exists or is charged. */
-export function preflightDelegateRequests(requests: DelegateRequest[], rt: DelegateRuntime): string[] {
+/** Structural preflight only: ids, fields and static role/model shape.
+ * Dynamic quota/health and current route existence must not be checked
+ * here: reserveDelegateSlots reads stored bindings first, reuses them
+ * verbatim, and only then applies fresh policy checks. Checking the
+ * current policy here would reject a replay whose stored route was
+ * since renamed or deleted, and would reject roleless legacy tasks
+ * that have no role to validate. Fresh route existence/quota/lease
+ * admission is enforced at durable reserve time instead. */
+export function preflightDelegateRequests(requests: DelegateRequest[], rt: DelegateRuntime, opts?: { deferConfigValidation?: boolean }): string[] {
   const seen = new Set<string>();
   const errors: string[] = [];
-  for (const req of requests) {
-    if (!isStructuredRequest(req)) continue;
+  // Final ids include synthesized legacy slot labels: a custom id equal
+  // to a legacy slot label is a duplicate, not a second identity.
+  requests.forEach((req, index) => {
+    const structured = isStructuredRequest(req);
+    const finalId = structured ? (typeof req.id === 'string' ? req.id.trim() : '') : delegateSlotId(index);
+    if (finalId) {
+      if (seen.has(finalId)) errors.push(`重复的任务 ID：${finalId}`);
+      else seen.add(finalId);
+    }
+    if (!structured) return;
     if (!req.id?.trim()) errors.push('结构化任务缺少稳定 id');
-    else if (seen.has(req.id.trim())) errors.push(`重复的任务 ID：${req.id.trim()}`);
-    else seen.add(req.id.trim());
     if (!req.role?.trim()) errors.push(`结构化任务 ${req.id ?? '?'} 缺少 role`);
+    if (req.route !== undefined && !req.route?.trim()) errors.push(`结构化任务 ${req.id ?? '?'} 的 route 无效`);
+  });
+  // Static role/model validation without dynamic quota or lease claims:
+  // hosts with routing provide validateRequest; legacy runtimes without
+  // routing fall back to planning (which for them is purely static).
+  // Only structured tasks carry a role: roleless legacy delegation
+  // (delegate({task:'x'})) must never be rejected for missing role.
+  // Deferred mode (the delegate tool path): configuration-dependent
+  // validation is skipped here so reserveDelegateSlots can read stored
+  // bindings first; fresh requests still fail closed during planning.
+  if (opts?.deferConfigValidation) return errors;
+  if (typeof rt.validateRequest === 'function') {
+    for (const req of requests) {
+      if (!isStructuredRequest(req)) continue;
+      const problem = rt.validateRequest(req);
+      if (problem && !errors.includes(problem)) errors.push(problem);
+    }
+  } else if (rt && typeof rt.resolveRoute === 'function') {
+    const planned = planDelegateRequests(requests, rt);
+    // Preflight must stay pure: planning may claim a first-request lease
+    // on hosts whose resolver does, so release every lease it claimed.
+    for (const plan of planned.plans) {
+      if (plan.decision?.firstRequestId) {
+        try { rt.releaseRoutingLease?.(plan.decision); } catch { /* lease expiry is the backstop */ }
+      }
+    }
+    for (const e of planned.errors) {
+      // Dynamic quota/lease/route-existence failures are not preflight
+      // errors: they are decided at durable reserve time against stored
+      // bindings first, so a replay whose route was since deleted still
+      // reuses its stored decision. Fresh failures still fail closed
+      // there. Static role/model errors remain preflight errors.
+      if (/没有可用候选|quota exhausted|first-lease|未知 route|无法解析/i.test(e)) continue;
+      if (!errors.includes(e)) errors.push(e);
+    }
   }
-  const planned = planDelegateRequests(requests, rt);
-  for (const e of planned.errors) if (!errors.includes(e)) errors.push(e);
   return errors;
 }
 
@@ -666,6 +888,8 @@ export function normalizeDelegateArgs(a: Record<string, unknown>): NormalizedDel
     if (obj.model !== undefined && !model) errors.push(`结构化任务 ${id} 的 model 无效`);
     const thinking = obj.thinking === undefined ? undefined : typeof obj.thinking === 'string' ? obj.thinking.trim() : '';
     if (obj.thinking !== undefined && !thinking) errors.push(`结构化任务 ${id} 的 thinking 无效`);
+    const route = obj.route === undefined ? undefined : typeof obj.route === 'string' ? obj.route.trim() : '';
+    if (obj.route !== undefined && !route) errors.push(`结构化任务 ${id} 的 route 无效`);
     requests.push({
       task, tier, tierExplicit, role, id, structured: true,
       ...(background ? { background: true } : {}),
@@ -673,6 +897,7 @@ export function normalizeDelegateArgs(a: Record<string, unknown>): NormalizedDel
       ...(forbidden !== undefined ? { forbidden } : {}),
       ...(model ? { model } : {}),
       ...(thinking ? { thinking } : {}),
+      ...(route ? { route } : {}),
     });
   }
   if (errors.length) return { requests: [], error: errors.join('\n') };
@@ -778,7 +1003,11 @@ export async function runDelegate(
   const signal = host.signal;
   const planned = planDelegateRequests([req], rt);
   const plan = planned.plans[0]!;
+  const releaseLease = () => {
+    try { rt.releaseRoutingLease?.(plan.decision); } catch { /* lease expiry is the backstop */ }
+  };
   if (signal?.aborted) {
+    releaseLease();
     return { ...outcomeMeta(req, plan.ref, plan.tier), status: 'failed', terminal: parentAbortTerminal(signal), text: '', model: '?', error: parentAbortError(signal) };
   }
   const tier: DelegateTier = plan.tier;
@@ -823,7 +1052,8 @@ export async function runDelegate(
     try {
       // The whole child turn runs under the delegate-child identity, so a
       // budget guard can tell this same-process child from its parent.
-      settled = await withDelegateChildIdentity(async () => {
+      // Routed children additionally run under per-request quota enforcement.
+      settled = await withRouting(rt, plan.decision, () => withDelegateChildIdentity(async () => {
         // Re-check after attribution: a parent timeout/cancel that landed
         // while recordDelegate was in flight must not admit a child turn.
         signal?.throwIfAborted();
@@ -833,20 +1063,24 @@ export async function runDelegate(
           signal.throwIfAborted();
         }
         return sub.wait(context);
-      });
+      }));
     } finally {
       signal?.removeEventListener('abort', onParentAbort);
       await abortChild;
     }
     if (settled?.status !== 'done') {
+      // Non-throwing failure: compensate an undispatched first lease
+      // (release is a no-op once dispatched, so this cannot free a send).
+      releaseLease();
       // `reason` is a short code (model_error); the message says what actually went wrong
       const detail = settled?.detail ?? settled?.error?.message ?? settled?.reason ?? settled?.status ?? 'unknown';
-      return {
+      const acc = await accounting();
+      return withDecisionCosts({
         ...outcomeMeta(req, ref, tier), status: 'failed',
         terminal: signal?.aborted ? parentAbortTerminal(signal) : terminalOf(String(detail), settled?.status),
         text: '', model: label, conversation_id: String(conv.id),
-        error: signal?.aborted ? parentAbortError(signal) : String(detail), ...await accounting(),
-      };
+        error: signal?.aborted ? parentAbortError(signal) : String(detail), ...acc,
+      }, acc.usage, rt.models, plan.decision);
     }
     const entry: any = await conv.commit((tx: any) => tx.entry(AssistantEntry, settled.answer), context);
     const msgs: any[] = entry?.model ?? [];
@@ -857,32 +1091,35 @@ export async function runDelegate(
     // its evidence kept, never a completed result (and never an older answer).
     const problem = assistantAnswerProblem(last, text);
     if (problem) {
+      releaseLease();
       const usage = await conversationUsage(harness, conv.id);
-      return {
+      return withDecisionCosts({
         ...outcomeMeta(req, ref, tier), status: 'failed', terminal: 'failed', text: '',
         model: label, conversation_id: String(conv.id),
         error: `子任务回答未计为完成：${problem}`,
         usage: usage ?? last.usage ?? null,
         cost: usage ? usageCost(usage) : estimateCost(rt.models, last),
-      };
+      }, usage ?? last.usage, rt.models, plan.decision);
     }
     // The child's own ledger: every request it made, not just the last one
     const usage = await conversationUsage(harness, conv.id);
-    return {
+    return withDecisionCosts({
       ...outcomeMeta(req, ref, tier), status: 'ok', terminal: 'ok', text, model: `${last.provider ?? ref.provider}/${last.model ?? ref.modelId}`,
       conversation_id: String(conv.id), usage: usage ?? last.usage ?? null,
       cost: usage ? usageCost(usage) : estimateCost(rt.models, last),
-    };
+    }, usage ?? last.usage, rt.models, plan.decision);
   } catch (e) {
     // Cancelled or failed: the child must not keep running after its parent stopped caring
+    releaseLease();
     if (conv) await conv.abort(BACKGROUND_CONTEXT).catch(() => {});
     const message = String((e as Error)?.message ?? e).slice(0, 300);
-    return {
+    const acc = await accounting();
+    return withDecisionCosts({
       ...outcomeMeta(req, ref, tier), status: 'failed', terminal: signal?.aborted ? parentAbortTerminal(signal) : terminalOf(message), text: '',
       model: label, conversation_id: conv ? String(conv.id) : undefined,
       error: signal?.aborted ? parentAbortError(signal) : message,
-      ...await accounting(),
-    };
+      ...acc,
+    }, acc.usage, rt.models, plan.decision);
   } finally {
     unregisterProgress?.();
   }
@@ -940,12 +1177,74 @@ export async function reserveDelegateSlots(args: {
 }): Promise<DelegateReservation> {
   const { api, requests, rt, context } = args;
   const backgroundLimits = resolveBackgroundLimits(process.env, args.backgroundLimits ?? {});
-  const planned = planDelegateRequests(requests, rt);
-  if (planned.errors.length) return { kind: 'invalid', errors: planned.errors };
+  // Replay reuse: read existing bindings first (read-only commit) so a
+  // replayed slot reuses its stored routing decision verbatim, even if the
+  // current time, quota or policy would now choose differently. This read
+  // creates nothing and reserves nothing.
+  let reuseMap = new Map<number, DelegateResolvedRoute>();
+  try {
+    const peek: any = await api.commit(async (tx: any) => {
+      const live: any = await tx.doc(LiveDoc, api.conversationId);
+      const inputs: any[] = live?.run?.inputs ?? [];
+      const requestIds = new Set<string>();
+      for (const inputId of inputs) {
+        const rec: any = await tx.submission(inputId);
+        if (rec?.requestId) requestIds.add(String(rec.requestId));
+      }
+      if (requestIds.size !== 1) return undefined;
+      const parentRequestId = [...requestIds][0]!;
+      const slotsDoc: any = await tx.doc(DelegateSlotsDoc, api.conversationId, parentRequestId, parentRequestId);
+      return { parentRequestId, bindings: (slotsDoc.bindings ?? {}) as Record<string, DelegateSlotBinding>, slots: (slotsDoc.slots ?? {}) as Record<string, number> };
+    }, context);
+    if (peek) {
+      requests.forEach((req, index) => {
+        // Stored bindings are read before any config-dependent validation:
+        // a replay reuses them verbatim even if the role/route config has
+        // since changed. The legacy-preserving primary key is tried first,
+        // then the interim always-with-route-slot key; an explicit route
+        // never falls back to a routeless binding.
+        const keys = [delegateSlotKey(peek.parentRequestId, api.callId, req, index), delegateSlotKeyAlternate(peek.parentRequestId, api.callId, req, index)].filter((k): k is string => Boolean(k));
+        for (const slotKey of keys) {
+          const binding = peek.bindings[slotKey];
+          if (!binding || peek.slots[slotKey] === undefined) continue;
+          if (binding.decision?.policyRev && binding.decision.offer) {
+            reuseMap.set(index, {
+              provider: (binding.decision as any).providerId ?? binding.decision.provider, modelId: binding.decision.model, thinking: binding.decision.thinking,
+              modelName: binding.decision.route, viaRoute: true, decision: binding.decision,
+            });
+          } else if (binding.provider && binding.model) {
+            // Static (unrouted) replays also reuse their stored physical
+            // ref, so a role removed after dispatch cannot block replay.
+            reuseMap.set(index, {
+              provider: binding.provider, modelId: binding.model, thinking: binding.thinking ?? 'off',
+              modelName: binding.route, viaRoute: false,
+            });
+          }
+          break;
+        }
+      });
+    }
+  } catch { /* a failed peek falls through to fresh planning; the atomic commit still verifies bindings */ }
+  const planned = planDelegateRequests(requests, rt, {
+    reuse: (_req, index) => reuseMap.get(index),
+  });
+  // First-request leases claimed during fresh planning are compensated
+  // (released as unsent) whenever the durable commit does not bind them.
+  const releaseFreshLeases = () => {
+    for (const plan of planned.plans) {
+      if (plan.decision?.firstRequestId && !reuseMap.has(plan.index)) {
+        try { rt.releaseRoutingLease?.(plan.decision); } catch { /* lease expiry is the backstop */ }
+      }
+    }
+  };
+  if (planned.errors.length) { releaseFreshLeases(); return { kind: 'invalid', errors: planned.errors }; }
   if (requests.some((r) => r.background === true) && (!args.parentSessionId || !args.parentHome)) {
+    releaseFreshLeases();
     return { kind: 'invalid', errors: ['后台委派缺少父会话归属，未创建子会话'] };
   }
-  return api.commit(async (tx: any) => {
+  let committed: DelegateReservation;
+  try {
+    committed = await api.commit(async (tx: any) => {
     // Every table read happens before the first table write in this commit.
     const live: any = await tx.doc(LiveDoc, api.conversationId);
     const inputs: any[] = live?.run?.inputs ?? [];
@@ -960,10 +1259,15 @@ export async function reserveDelegateSlots(args: {
     const slots: Record<string, number> = slotsDoc.slots ?? {};
     const bindings: Record<string, DelegateSlotBinding> = slotsDoc.bindings ?? {};
     const used = Number(slotsDoc.used ?? 0);
-    const plans: DelegateSlotPlan[] = planned.plans.map((plan) => ({
-      ...plan,
-      slotKey: delegateSlotKey(parentRequestId, api.callId, plan.req, plan.index),
-    }));
+    const plans: DelegateSlotPlan[] = planned.plans.map((plan) => {
+      // Resolve against stored bindings under either slot identity format
+      // (legacy-preserving primary, interim alternate); fresh slots use the
+      // primary key. An explicit route never resolves to a routeless key.
+      const primary = delegateSlotKey(parentRequestId, api.callId, plan.req, plan.index);
+      const alternate = delegateSlotKeyAlternate(parentRequestId, api.callId, plan.req, plan.index);
+      const slotKey = alternate && bindings[alternate] !== undefined ? alternate : primary;
+      return { ...plan, slotKey };
+    });
     // Verify every existing binding before creating or writing anything: a
     // changed route or a slot value no longer pointing at its bound child must
     // fail closed, never reuse or misdeliver a child.
@@ -988,7 +1292,13 @@ export async function reserveDelegateSlots(args: {
         mismatches.push(`任务 ${plan.id}：重放绑定校验失败（槽位子会话 ${String(slots[plan.slotKey])} 与绑定记录 ${String(binding.childConversationId)} 不一致），未复用`);
         continue;
       }
-      if (binding.route !== plan.routeLabel || binding.fingerprint !== plan.fingerprint) {
+      if (binding.decision && (!binding.decision.policyRev || !binding.decision.offer || !binding.decision.account)) {
+        mismatches.push(`任务 ${plan.id}：重放路由校验失败（存储决策不完整：缺少 policyRev/offer/account），未复用`);
+        continue;
+      }
+      const fingerprintOk = binding.fingerprint === plan.fingerprint
+        || (plan.ref !== undefined && binding.fingerprint === delegateFingerprintLegacy(plan.req, plan.ref));
+      if (binding.route !== plan.routeLabel || !fingerprintOk) {
         mismatches.push(`任务 ${plan.id}：重放路由校验失败（原 ${binding.route}，现 ${plan.routeLabel}），未复用`);
         continue;
       }
@@ -1044,6 +1354,9 @@ export async function reserveDelegateSlots(args: {
           modelName: ref.modelName ?? '',
           thinking: ref.thinking ?? 'off',
           route: plan.routeLabel!,
+          ...(plan.decision ? { decision: plan.decision } : {}),
+          ...(rt.routingPaths?.policyPath ? { policyPath: rt.routingPaths.policyPath } : {}),
+          ...(rt.routingPaths?.statePath ? { statePath: rt.routingPaths.statePath } : {}),
           createdAt: now,
           deadlineAt,
           idleRemindMs: backgroundLimits.idleRemindMs,
@@ -1071,6 +1384,7 @@ export async function reserveDelegateSlots(args: {
           thinking: ref.thinking ?? 'off',
           structured: plan.structured,
           index: plan.index,
+          ...(plan.decision ? { decision: plan.decision } : {}),
           background: true,
           backgroundTaskId: Number(taskId),
           backgroundJobId: jobId,
@@ -1132,6 +1446,7 @@ export async function reserveDelegateSlots(args: {
         thinking: plan.ref!.thinking ?? 'off',
         structured: plan.structured,
         index: plan.index,
+        ...(plan.decision ? { decision: plan.decision } : {}),
       };
       plan.childConversationId = childId;
     }
@@ -1140,11 +1455,17 @@ export async function reserveDelegateSlots(args: {
         plan.childConversationId = Number(slots[plan.slotKey]);
       }
     }
-    slotsDoc.slots = slots;
-    slotsDoc.bindings = bindings;
-    slotsDoc.used = used + fresh.length;
-    return { kind: 'ready', parentRequestId, plans } as DelegateReservation;
-  }, context);
+      slotsDoc.slots = slots;
+      slotsDoc.bindings = bindings;
+      slotsDoc.used = used + fresh.length;
+      return { kind: 'ready', parentRequestId, plans } as DelegateReservation;
+    }, context);
+  } catch (e) {
+    releaseFreshLeases();
+    throw e;
+  }
+  if (committed.kind !== 'ready') releaseFreshLeases();
+  return committed;
 }
 
 /**
@@ -1172,12 +1493,19 @@ export async function runBoundDelegateSlot(args: {
   const ref = plan.ref!;
   const label = `${ref.provider}/${ref.modelId}`;
   const childId = args.childConversationId;
+  const releaseLease = () => {
+    // Confirmed-unsent lease compensation: release is a no-op once the
+    // lease is dispatched/settled (the governor refuses to free a sent
+    // claim), so this is safe on every failed path, including after sends.
+    try { rt.releaseRoutingLease?.(plan.decision); } catch { /* lease expiry is the backstop */ }
+  };
   const failed = async (error: string, terminal?: TaskTerminal): Promise<DelegateOutcome> => {
+    releaseLease();
     const usage = await conversationUsage(harness, childId);
-    return {
+    return withDecisionCosts({
       ...outcomeMeta(req, ref, tier), status: 'failed', terminal: terminal ?? (signal?.aborted ? parentAbortTerminal(signal) : terminalOf(error)),
       text: '', model: label, conversation_id: String(childId), error, usage, cost: usageCost(usage),
-    };
+    }, usage, rt.models, plan.decision);
   };
   if (signal?.aborted) return failed(parentAbortError(signal), parentAbortTerminal(signal));
   let conv: any;
@@ -1218,9 +1546,29 @@ export async function runBoundDelegateSlot(args: {
   signal?.addEventListener('abort', onParentAbort, { once: true });
   try {
     if (existing) {
+      // Settled submissions (done/unanswered) are replayable previews:
+      // waiting on them returns immediately with no new send. An
+      // unsettled (queued/placed) submission under a limited decision is
+      // interrupted foreground work whose per-request guard cannot be
+      // proven after the interruption, so it is refused here — before any
+      // wait/resume or new submit — with zero new sends. The child
+      // conversation is aborted so the scheduler does not run the placed
+      // submission after this slot returns failed. This is a delegate-point
+      // refusal, not a cross-crash per-HTTP guarantee: it does not claim
+      // to undo sends a scheduler race may already have started before
+      // this check (Phase 1 narrowed scope).
+      const existingStatus = (existing as any)?.status;
+      const existingSettled = existingStatus === 'done' || existingStatus === 'unanswered';
+      if (plan.decision?.limit && !existingSettled) {
+        await conv.abort(BACKGROUND_CONTEXT).catch(() => {});
+        return failed(`有限额 route ${plan.decision.route}/${plan.decision.offer} 中断的前台 generation 未完成（submission ${String(existingStatus ?? 'unknown')}），拒绝恢复续行，未发送新请求`, 'failed');
+      }
       const sub: any = await harness.submission(existing.id, context);
       if (!sub) return failed('子提交已消失，未重投');
-      settled = await withDelegateChildIdentity(() => sub.wait(context));
+      settled = await withRouting(rt, plan.decision, () => withDelegateChildIdentity(() => sub.wait(context)), { slotKey: args.slotKey });
+      // Note: a replayed slot reuses its stored decision; waiting on a
+      // settled existing submission sends no new provider request, so no
+      // new reservation is made (the wrapper only reserves per actual send).
     } else {
       // Attribution before submit: a crash after submit must leave a record
       // recovery can verify. If recording fails, the child is aborted and
@@ -1237,7 +1585,7 @@ export async function runBoundDelegateSlot(args: {
           return failed(String((e as Error)?.message ?? e).slice(0, 300));
         }
       }
-      settled = await withDelegateChildIdentity(async () => {
+      settled = await withRouting(rt, plan.decision, () => withDelegateChildIdentity(async () => {
         signal?.throwIfAborted();
         const sub: any = await conv.submit({ type: 'input', requestId: args.slotKey, content: childTaskPrompt(req) }, context);
         if (signal?.aborted) {
@@ -1245,7 +1593,7 @@ export async function runBoundDelegateSlot(args: {
           signal.throwIfAborted();
         }
         return sub.wait(context);
-      });
+      }), { slotKey: args.slotKey });
     }
   } catch (e) {
     if (conv) await conv.abort(BACKGROUND_CONTEXT).catch(() => {});
@@ -1277,34 +1625,197 @@ export async function runBoundDelegateSlot(args: {
   const problem = assistantAnswerProblem(last, text);
   if (problem) return failed(`子任务回答未计为完成：${problem}`);
   const usage = await conversationUsage(harness, childId);
-  return {
+  return withDecisionCosts({
     ...outcomeMeta(req, ref, tier), status: 'ok', terminal: 'ok', text, model: `${last.provider ?? ref.provider}/${last.model ?? ref.modelId}`,
     conversation_id: String(childId), usage: usage ?? last.usage ?? null,
     cost: usage ? usageCost(usage) : estimateCost(rt.models, last),
-  };
+  }, usage ?? last.usage, rt.models, plan.decision);
 }
 
-/** Durable keeps one usage ledger per conversation: sum its buckets */
+/** Durable keeps one usage ledger per conversation: sum its buckets.
+ * Cost provenance is preserved per bucket (model vs tool): provider-reported
+ * totals (explicit `totalFromProvider === true`) are summed separately from
+ * catalog estimates, and a ledger with no numeric cost stays unknown (no
+ * cost.total) instead of an initial zero. The returned total keeps the
+ * merged aggregate existing consumers read; the `modelUsage`/`toolUsage`
+ * subtotals keep each bucket's tokens and cost provenance so decision
+ * pricing can reprice model usage without repricing tool usage. */
 export async function conversationUsage(harness: any, conversationId: any): Promise<any | undefined> {
   try {
     const state: any = await harness.snapshot(UsageDoc, conversationId, BACKGROUND_CONTEXT);
     if (!state) return undefined;
-    const total: any = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } };
-    for (const bucket of [state.models ?? {}, state.tools ?? {}]) {
-      for (const u of Object.values(bucket) as any[]) {
-        total.input += u?.input ?? 0; total.output += u?.output ?? 0;
-        total.cacheRead += u?.cacheRead ?? 0; total.cacheWrite += u?.cacheWrite ?? 0;
-        total.cost.total += u?.cost?.total ?? 0;
+    const aggregateBucket = (entries: any[]) => {
+      const usage: any = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0, totalFromProvider: false } };
+      let hasCost = false;
+      let providerCost = 0;
+      let providerSeen = false;
+      let estimatedSeen = false;
+      let rawTotalTokens = 0;
+      for (const u of entries) {
+        usage.input += u?.input ?? 0; usage.output += u?.output ?? 0;
+        usage.cacheRead += u?.cacheRead ?? 0; usage.cacheWrite += u?.cacheWrite ?? 0;
+        rawTotalTokens += u?.totalTokens ?? ((u?.input ?? 0) + (u?.output ?? 0) + (u?.cacheRead ?? 0) + (u?.cacheWrite ?? 0));
+        const c = u?.cost?.total;
+        if (typeof c === 'number' && Number.isFinite(c)) {
+          hasCost = true;
+          usage.cost.total += c;
+          if (u?.cost?.totalFromProvider === true) { providerSeen = true; providerCost += c; }
+          else estimatedSeen = true;
+        }
       }
+      if (!hasCost) {
+        delete usage.cost.total;
+        delete usage.cost.totalFromProvider;
+      } else {
+        // Provider-reported only when every contributing cost is provider:
+        // a mixed total contains estimates and must not be labeled provider.
+        usage.cost.totalFromProvider = providerSeen && !estimatedSeen;
+        if (providerSeen && estimatedSeen) {
+          usage.cost.providerTotal = providerCost;
+          usage.cost.estimatedTotal = usage.cost.total - providerCost;
+        }
+      }
+      usage.totalTokens = rawTotalTokens || (usage.input + usage.output + usage.cacheRead + usage.cacheWrite);
+      return { usage, hasCost, providerSeen, estimatedSeen, providerCost, rawTotalTokens };
+    };
+    const models = aggregateBucket(Object.values(state.models ?? {}) as any[]);
+    const tools = aggregateBucket(Object.values(state.tools ?? {}) as any[]);
+    const total: any = {
+      input: models.usage.input + tools.usage.input,
+      output: models.usage.output + tools.usage.output,
+      cacheRead: models.usage.cacheRead + tools.usage.cacheRead,
+      cacheWrite: models.usage.cacheWrite + tools.usage.cacheWrite,
+      totalTokens: 0,
+      cost: { total: 0, totalFromProvider: false },
+      modelUsage: models.usage,
+      toolUsage: tools.usage,
+    };
+    total.totalTokens = (models.rawTotalTokens + tools.rawTotalTokens) || (total.input + total.output + total.cacheRead + total.cacheWrite);
+    if (!(models.hasCost || tools.hasCost)) {
+      delete total.cost.total;
+      delete total.cost.totalFromProvider;
+      return total;
     }
-    total.totalTokens = total.input + total.output + total.cacheRead + total.cacheWrite;
+    total.cost.total = (typeof models.usage.cost.total === 'number' ? models.usage.cost.total : 0)
+      + (typeof tools.usage.cost.total === 'number' ? tools.usage.cost.total : 0);
+    const providerSeen = models.providerSeen || tools.providerSeen;
+    const estimatedSeen = models.estimatedSeen || tools.estimatedSeen;
+    total.cost.totalFromProvider = providerSeen && !estimatedSeen;
+    if (providerSeen && estimatedSeen) {
+      total.cost.providerTotal = models.providerCost + tools.providerCost;
+      total.cost.estimatedTotal = total.cost.total - total.cost.providerTotal;
+    }
     return total;
   } catch { return undefined; }
 }
 
+/** Numeric total cost regardless of provenance (catalog estimate fallback). */
 function usageCost(usage: any): number | undefined {
   const total = usage?.cost?.total;
   return typeof total === 'number' ? total : undefined;
+}
+
+/** Attach decision metadata and split cost by bucket provenance (once).
+ * Only `totalFromProvider === true` evidence counts as provider-reported;
+ * decision/catalog totals are estimates, and missing cost stays unknown.
+ * Model and tool usage are priced separately: input without a bucket
+ * split (assistant entry usage) is model usage only. */
+function withDecisionCosts(outcome: DelegateOutcome, usage: any, models: Models, decision: import('./routing.ts').RoutingDecisionMeta | undefined): DelegateOutcome {
+  if (!decision) return outcome;
+  const bucketed = usage?.modelUsage !== undefined && usage?.toolUsage !== undefined;
+  const modelUsage = usage?.modelUsage ?? usage;
+  const toolUsage = usage?.toolUsage;
+  const tokensOf = (u: any) => (u?.input ?? 0) + (u?.output ?? 0) + (u?.cacheRead ?? 0) + (u?.cacheWrite ?? 0);
+  const portionsOf = (u: any) => ({
+    provider: providerReportedCost(u) ?? (typeof u?.cost?.providerTotal === 'number' ? u.cost.providerTotal : undefined),
+    estimated: typeof u?.cost?.estimatedTotal === 'number' ? u.cost.estimatedTotal : undefined,
+    catalog: typeof u?.cost?.total === 'number' ? u.cost.total : undefined,
+  });
+  // Model portion: provider evidence (including an explicitly reported
+  // zero) stays provider and is never replaced by an estimate. Wholly
+  // non-provider model usage is repriced from decision pricing (price x
+  // factor, once): the catalog total without the route factor must not
+  // win, and a missing offer price stays unknown (a catalog 0 must not
+  // mask it). A model bucket mixed within itself keeps its catalog
+  // estimated portion because its tokens cannot be split by provenance.
+  // An empty bucketed model bucket (no tokens, no cost) is neutral.
+  const modelPortions = portionsOf(modelUsage);
+  let modelProvider: number | undefined;
+  let modelEstimated: number | undefined;
+  let modelUnknown = false;
+  if (modelPortions.provider !== undefined && modelPortions.estimated !== undefined) {
+    modelProvider = modelPortions.provider;
+    modelEstimated = modelPortions.estimated;
+  } else if (modelPortions.provider !== undefined) {
+    modelProvider = modelPortions.provider;
+  } else if (bucketed && tokensOf(modelUsage) === 0 && modelPortions.catalog === undefined) {
+    // Empty model bucket: no model cost contribution.
+  } else {
+    const decisionEstimate = estimateCostFromDecision(modelUsage, decision);
+    if (decisionEstimate !== undefined) modelEstimated = decisionEstimate;
+    else modelUnknown = true;
+  }
+  // Tool portion: retained as reported or catalog-estimated, never
+  // repriced at decision prices. Used tool tokens with no cost evidence
+  // are unknown; an empty tool bucket is neutral.
+  const toolPortions = portionsOf(toolUsage);
+  let toolProvider: number | undefined;
+  let toolEstimated: number | undefined;
+  let toolUnknown = false;
+  if (toolUsage) {
+    if (toolPortions.provider !== undefined && toolPortions.estimated !== undefined) {
+      toolProvider = toolPortions.provider;
+      toolEstimated = toolPortions.estimated;
+    } else if (toolPortions.provider !== undefined) {
+      toolProvider = toolPortions.provider;
+    } else if (toolPortions.catalog !== undefined) {
+      toolEstimated = toolPortions.catalog;
+    } else if (tokensOf(toolUsage) > 0) {
+      toolUnknown = true;
+    }
+  }
+  if (modelUnknown || toolUnknown) {
+    return {
+      ...outcome, decision,
+      cost: undefined as any,
+      cost_source: 'unknown' as DelegateOutcome['cost_source'],
+    };
+  }
+  const hasEstimated = modelEstimated !== undefined || toolEstimated !== undefined;
+  const estimatedTotal = (modelEstimated ?? 0) + (toolEstimated ?? 0);
+  const totalCost = (modelProvider ?? 0) + estimatedTotal + (toolProvider ?? 0);
+  if (hasEstimated) {
+    return {
+      ...outcome, decision,
+      cost: totalCost,
+      cost_source: 'estimated' as DelegateOutcome['cost_source'],
+      cost_estimated: estimatedTotal,
+    };
+  }
+  if (modelProvider !== undefined || toolProvider !== undefined) {
+    return {
+      ...outcome, decision,
+      cost: totalCost,
+      cost_source: 'provider' as DelegateOutcome['cost_source'],
+    };
+  }
+  // No cost evidence at all (e.g. empty usage): unknown, never zero.
+  return {
+    ...outcome, decision,
+    cost: undefined as any,
+    cost_source: 'unknown' as DelegateOutcome['cost_source'],
+  };
+}
+
+/** Run a routed child body under the host's per-request enforcement hook when present. */
+async function withRouting<T>(rt: DelegateRuntime, decision: import('./routing.ts').RoutingDecisionMeta | undefined, fn: () => Promise<T>, ctx?: { slotKey?: string }): Promise<T> {
+  if (decision?.limit && !rt.withRoutingDecision) {
+    // A limited decision without its per-request enforcement hook must
+    // fail closed before any send, never run unguarded.
+    throw new Error(`有限额 route ${decision.route}/${decision.offer} 缺少 per-request 配额守卫，未投递`);
+  }
+  if (decision && rt.withRoutingDecision) return rt.withRoutingDecision(decision, fn, ctx);
+  return fn();
 }
 
 /** Catalog prices x this response's usage: the same numbers the footer shows */
@@ -1390,7 +1901,7 @@ export function createDelegateTool(opts: { runtime: () => DelegateHost | undefin
         api.output(`一次最多 ${MAX_DELEGATES_PER_RUN} 个子任务（收到 ${requests.length}）`);
         return { isError: true };
       }
-      const errors = preflightDelegateRequests(requests, live.rt);
+      const errors = preflightDelegateRequests(requests, live.rt, { deferConfigValidation: true });
       if (errors.length) { api.output(errors.join('\n')); return { isError: true }; }
       const started = Date.now();
       const results = await live.run(requests, live.rt, context, api);
@@ -1536,7 +2047,8 @@ export function delegateEventPayload(results: DelegateOutcome[]): Record<string,
       terminal: r.terminal ?? null, id: r.id ?? null, thinking: r.thinking ?? null,
       model: r.model, requested_model: r.requested_model ?? null, model_name: r.model_name ?? null,
       conversation_id: r.conversation_id ?? null,
-      cost: r.cost ?? null, error: r.error ?? null,
+      cost: r.cost ?? null, cost_estimated: r.cost_estimated ?? null, cost_source: r.cost_source ?? null,
+      decision: r.decision ?? null, diagnostics: r.diagnostics ?? null, error: r.error ?? null,
       usage: r.usage ?? null,
       ...(r.background === true ? { background: true, job_id: r.background_job_id ?? null, durable_task_id: r.background_task_id ?? null } : {}),
     })),

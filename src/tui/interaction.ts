@@ -19,6 +19,7 @@ import { HELP } from './commands.ts';
 export const SLASH_COMMANDS: SlashCommand[] = [
   { name: 'init', description: '读仓库并写 AGENTS.md' },
   { name: 'model', description: '换模型（不带参数列全部）', argumentHint: '[名字|provider/model]' },
+  { name: 'routes', description: '只读查看 route 绑定、固定角色与解释（policy: 限定策略 route）', argumentHint: '[name|policy:<name>]' },
   { name: 'thinking', description: '查看或设置思考档位', argumentHint: '[档位]' },
   { name: 'new', description: '开一个新会话' },
   { name: 'resume', description: '切到第 n 个会话', argumentHint: '<n>' },

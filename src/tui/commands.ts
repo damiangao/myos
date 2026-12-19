@@ -41,6 +41,8 @@ export interface SlashContext {
   resume: (n?: string) => Promise<void>;
   model: (name?: string) => Promise<void>;
   thinking: (level?: string) => Promise<void>;
+  /** Read-only route explanation (`/routes` lists bindings, `/routes <name|policy:<name>>` explains one). */
+  routes?: (name?: string) => Promise<unknown>;
   trust: () => Promise<void>;
   reload: () => Promise<void>;
   /** Session tree rows for the interactive picker */
@@ -60,6 +62,7 @@ export const HELP = `命令：
   /new             开一个新会话
   /resume <id>     切到某个会话（id 或唯一前缀）
   /model [名字]    换模型（weak / strong / opus / provider/model；不带参数列全部）
+  /routes [name|policy:<name>]  只读查看 route 绑定、固定角色与解释（裸名优先固定角色，policy: 限定策略 route，无预留、无联网）
   /thinking [lvl]  查看当前档位或设置模型支持的思考等级
   /reload          重新加载扩展与 skills（写完新工具后用）
   /trust           记住这个目录的项目信任（下次不再跳过项目级 skills）
@@ -98,6 +101,13 @@ export async function handleSlash(input: string, c: SlashContext): Promise<boole
       await c.resume(rest[0]); return true;
     case 'model': await c.model(rest[0]); return true;
     case 'thinking': await c.thinking(rest[0]); return true;
+    case 'routes':
+    case 'route': {
+      if (!c.routes) { c.help(); return true; }
+      // The host wrapper shows the returned text; this only dispatches.
+      await c.routes(rest[0] === 'explain' ? rest[1] : rest[0]);
+      return true;
+    }
     case 'fork': await c.fork(); return true;
     case 'clone': await c.clone(); return true;
     case 'tree': await c.tree(); return true;

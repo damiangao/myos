@@ -134,6 +134,7 @@ export interface ChatTuiOptions {
     resume: (id?: string) => Promise<string>;
     model: (name?: string) => Promise<string>;
     thinking: (level?: string) => Promise<string>;
+    routes?: (name?: string) => Promise<string>;
     thinkingOptions?: () => Promise<{ current: string; levels: string[] } | null>;
     tierList?: () => Promise<{ tier: string; provider: string; model: string; thinking: string; overridden: boolean }[]>;
     thinkingLevelsFor?: (modelName: string) => Promise<string[]>;
@@ -1187,6 +1188,7 @@ export async function startChatTui(opt: ChatTuiOptions): Promise<void> {
         trust: async () => { show(await opt.ctx?.trust()); },
         model: async (name) => { show(await pickModel(name)); },
         thinking: async (level) => { show(level ? await opt.ctx?.thinking(level) : await pickThinking()); },
+        routes: async (name) => { show(await opt.ctx?.routes?.(name) ?? '未配置 route 绑定'); },
         fork: async () => show(await opt.ctx?.fork()),
         clone: async () => show(await opt.ctx?.clone()),
         tree: async () => show(await pickTree()),

@@ -1,0 +1,61 @@
+# Example Pi routing policy. Reference only: never auto-loaded, never run.
+#
+# Copy to <agentDir>/model-routing/policy.yaml (default PI_ROUTE_POLICY
+# override also works), register your own providers/credentials in Pi, then
+# load src/pi-route/index.ts with `pi -e` and select route/<name>.
+#
+# Pi routing has no quota ledger: do NOT add limits, rpm, daily, or guarded
+# transports here. They would not be enforced in Pi and are reported as
+# diagnostics in /routes. All offers below use paid endpoints.
+version: 1
+timezone: Asia/Shanghai
+
+accounts:
+  nexus-main: { provider: nexus-codex }
+  openrouter-main: { provider: openrouter }
+  deepseek-main: { provider: deepseek }
+
+schedules:
+  deepseek-offpeak:
+    timezone: UTC
+    peak:
+      weekdays: [Mon, Tue, Wed, Thu, Fri]
+      windows: ["01:00-04:00", "06:00-10:00"]
+
+offers:
+  # Communication and review: one quality model, no cost routing.
+  astra:
+    provider: nexus-codex
+    account: nexus-main
+    model: gpt-6.3-astra
+    thinking: high
+  # Code: use the declared paid model.
+  ember-paid:
+    provider: openrouter
+    account: openrouter-main
+    model: "meta/muse-ember:floor"
+    thinking: high
+  # Batch: idle-time DeepSeek only.
+  deepseek-offpeak:
+    provider: deepseek
+    account: deepseek-main
+    model: deepseek-flash
+    thinking: high
+
+routes:
+  chat:
+    candidates:
+      - use: astra
+  code:
+    candidates:
+      - use: ember-paid
+  batch:
+    candidates:
+      - use: deepseek-offpeak
+        when: { schedule: deepseek-offpeak }
+  # During peak hours only Ember is eligible. Off-peak, try DeepSeek first.
+  work-peak-valley:
+    candidates:
+      - use: deepseek-offpeak
+        when: { schedule: deepseek-offpeak }
+      - use: ember-paid

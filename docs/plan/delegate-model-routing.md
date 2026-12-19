@@ -22,12 +22,16 @@ MYOS 已依赖的 `pi-durable` 公开导出了 `@earendil-works/pi-durable/codem
 | `test` | DeepSeek Flash `max` | 一次性测试脚本、自动化测试结果和失败证据 |
 | `implement` | GPT-6.2 Sol `low` | 在任务范围内完成的功能改动 |
 | `design` | GPT-6.2 Sol `high` | 方案、取舍、可验证的完成条件 |
-| `review` | GPT-6.2 Sol `high` | 对指定 diff 的问题、证据和优先级 |
+| `review` | 固定物理模型 `nexus-codex/gpt-6.3-astra` `high` | 对指定 diff 的问题、证据和优先级 |
 | `docs` | Gemini 4 Neon `xhigh` | 根据最终实现写出的用户文档 |
 
 日常主会话拆出独立子任务后，`delegate` 接收每项的任务和预期交付物。结构化任务省略 `role` 时，**DeepSeek Flash `low` 在一次无工具调用的请求里给整批未指定角色的任务分类**，返回匹配任务 ID 的角色枚举。显式角色直接进入校验。拿到非法或缺失角色时先返回错误，由主会话纠正后再派发。混合需求由主会话拆成多个可验收的产物，例如把功能实现和评审分成两步。
 
 运行时从 profile 解析实际模型和思考档位，复用已有 `weak`、`strong` 模型引用及端点配置。分类器负责分派，评测 judge 负责打分。`jev` 以后可以接到同一套任务分类契约上。旧 `delegate` 单任务和字符串数组调用走原有的 `tier` 路径。
+
+固定评审（loop 0250）：默认 profile 的 `reviewer` 与 `review` 均配置物理 `nexus-codex/gpt-6.3-astra` + `high`，简写与结构化两种写法一致。角色配置明确选择物理 provider/model（`resolveModelName` 的 direct 形式）时，该绑定不被隐式执行档峰谷路由（`tierRoutes`）覆盖，并以 shadowed-route 诊断记录被遮蔽的 tier route；命名别名（含带斜杠的别名键）不算物理绑定，仍走普通峰谷路由，未配置的 direct 名称则 fail-closed。执行档手工改档时 direct 固定绑定仍按原 profile 登记集合生效，tier 别名与显式 tier 按生效档位执行。用户显式指定的 model、thinking、tier、route 仍按既有优先级胜出，其中显式静态 tier 使用档位自身的 thinking、不继承固定角色的 thinking，合法的手动 thinking 优先；普通非物理角色的峰谷路由、judge 与旧重放保持不变。固定模型未注册或缺少凭据时，结构化与简写均明确报错（模型不可用），不静默改派弱档。CLI `route explain reviewer|review` 与 TUI `/routes` 列表/解释均准确展示该固定绑定，列表中被遮蔽的同角色 route 标为 shadowed（任一 model+route 角色按实际优先级遮蔽，route-only 角色仍有效）；裸名优先固定角色，`policy:<name>` 限定查询同名策略 route（`myos route explain policy:<name>` 与 `/routes policy:<name>`），裸名仍不改变已有固定角色查询。
+
+具名查询契约（loop 0251）：合法自定义 profile 仅以 `routing.policyPath` 指向含 `work` 付费候选的策略且无角色、无档位路由时，CLI `route explain work` 与全屏 `/routes work` 均解释该候选，`policy:work` 亦成功。CLI 与 TUI 共用具名查询判断：显式 `policy:` 恒查策略，裸名先查固定角色，其余裸名按显式路径、角色路由或档位路由可达；绑定列表为空仅用于无参数列表，不再误报具名未配置。无显式绑定时 CLI 普通裸名保留原退出 3，TUI 既有裸名默认策略查询不收窄；缺文件报策略加载失败、未知 route 报未知 route，均只读不发请求、不建配额账本。
 
 Neon `xhigh` 是文档角色的首选。此前中转实测连续返回 529，启用需先核对当前端点与价格。它不可用时，流程展示文档步骤受阻，或者使用 profile 中明确配置的备选并标出切换原因。已完成的实现和验证结果照常交付。见 [历史端点实测](../ops/model-bakeoff.md)。
 

@@ -29,6 +29,7 @@ import {
 } from './background.ts';
 import { toolEventsFrom } from './transcript.ts';
 import { MAX_DELEGATES_PER_RUN, PARENT_TIMEOUT_REASON, outcomeMeta, runDelegate, reserveDelegateSlots, runBoundDelegateSlot, delegateRunIdFor, delegateAbortForParent, delegateEventPayload, conversationUsage, type DelegateCaller, type DelegateOutcome, type DelegateRequest, type DelegateRuntime, type DelegateToolApi } from './delegate.ts';
+import { wrapModelsWithRouting, registerRoutingBinding, unregisterRoutingBinding, enterMainRoutingScope, getRoutingScope, MAIN_ROUTING_SCOPE, type RoutingBinding } from './routing.ts';
 import { loadContext, renderContext } from './workspace.ts';
 import { readState, renderState } from './state.ts';
 import { BUDGET, renderRecall, type MemoryProvider } from './memory.ts';
@@ -455,6 +456,33 @@ export function contextTokensFromUsage(usage: any): number {
   return usage.totalTokens || ((usage.input ?? 0) + (usage.output ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0));
 }
 
+/** Delta cost preserving provenance: provider-reported and catalog parts
+ * move separately, and missing cost stays unknown (no numeric total)
+ * instead of becoming NaN or a sealed zero. */
+function deltaCost(total: any, before: any): any {
+  const totalCost = total?.cost?.total;
+  const beforeCost = before?.cost?.total;
+  if (typeof totalCost !== 'number' && typeof beforeCost !== 'number') return {};
+  const providerOf = (u: any): { amount: number; has: boolean } => {
+    const c = u?.cost;
+    if (!c || typeof c.total !== 'number') return { amount: 0, has: false };
+    // Explicit provider evidence counts even when the amount is zero:
+    // a reported $0 result is provider-reported, not estimated.
+    const has = c.totalFromProvider === true || typeof c.providerTotal === 'number';
+    if (c.totalFromProvider === true) return { amount: c.total, has };
+    return { amount: typeof c.providerTotal === 'number' ? c.providerTotal : 0, has };
+  };
+  const providerDelta = providerOf(total).amount - providerOf(before).amount;
+  const hasProvider = providerDelta !== 0 || providerOf(total).has;
+  const deltaTotal = (typeof totalCost === 'number' ? totalCost : 0) - (typeof beforeCost === 'number' ? beforeCost : 0);
+  const hasEstimated = deltaTotal - providerDelta !== 0;
+  return {
+    total: deltaTotal,
+    totalFromProvider: hasProvider && !hasEstimated,
+    ...(hasProvider && hasEstimated ? { providerTotal: providerDelta, estimatedTotal: deltaTotal - providerDelta } : {}),
+  };
+}
+
 /** Stop reasons whose usage must not describe the live context (pi/durable agree). */
 const CONTEXT_EXCLUDED_STOP = new Set(['aborted', 'error', 'deferred']);
 
@@ -593,9 +621,20 @@ async function harnessDeps(o: OpenSessionOptions, id: string): Promise<HarnessDe
   return { legacy, dbPath: legacy ?? storeDbPath(o.home), ctxFile, state, trust, policy, ...built };
 }
 
+/** One guarded Models proxy per source Models object (shared routing registry). */
+const routingModelsCache = new WeakMap<object, Models>();
+function routingModels(models: Models): Models {
+  let wrapped = routingModelsCache.get(models as object);
+  if (!wrapped) {
+    wrapped = wrapModelsWithRouting(models);
+    routingModelsCache.set(models as object, wrapped);
+  }
+  return wrapped;
+}
+
 function harnessOptions(o: OpenSessionOptions, deps: HarnessDeps, readOnly: boolean, onReport?: (report: any) => void) {
   return {
-    models: o.models,
+    models: routingModels(o.models),
     registry: deps.registry,
     env: (target: any) => new NodeExecutionEnv({ cwd: target.cwd ?? o.cwd }),
     settings: { compaction: { ...DEFAULT_COMPACTION_POLICY, ...(o.compaction ?? {}) } },
@@ -2623,6 +2662,23 @@ export async function openSession(o: OpenSessionOptions): Promise<HarnessSession
   installedDelegate.backgroundCancel = cancelBackgroundDelegateImpl;
   installedDelegate.backgroundReply = backgroundReplyImpl;
   installedDelegate.backgroundGuide = backgroundGuideImpl;
+  // Fail-closed recovery (Phase 1 narrowed scope): outstanding limited
+  // background jobs cannot be resumed with a per-request guard, so abort
+  // them before the scheduler resumes. The abort handler commits a
+  // terminal failure and sends nothing; unlimited jobs are unaffected.
+  // This pass only sees background task inputs; an interrupted limited
+  // foreground child submission is refused at the delegate replay point
+  // (runBoundDelegateSlot checks the stored decision and the existing
+  // submission status before any wait/resume), not here.
+  try {
+    const pending: any = await harness.inspect(BACKGROUND_CONTEXT);
+    for (const t of pending?.tasks ?? []) {
+      const input = t?.record?.input;
+      if (input?.decision?.limit) {
+        await harness.abortTask(t.record.id as any, BACKGROUND_CONTEXT).catch(() => undefined);
+      }
+    }
+  } catch { /* resume still proceeds; task phases themselves refuse limited work */ }
   harness.resume();
 
   return {
@@ -2661,6 +2717,9 @@ export async function openSession(o: OpenSessionOptions): Promise<HarnessSession
     },
     configure: (change) => conv.configure(change, BACKGROUND_CONTEXT),
     async ask(input: string, opts: AskOptions = {}): Promise<AskResult> {
+      // Main-session turns are never counted by a scoped child guard;
+      // a routed one-shot run already carries its child scope.
+      if (!getRoutingScope() || getRoutingScope() === MAIN_ROUTING_SCOPE) enterMainRoutingScope();
       const run_id = opts.runId ?? `r-${randomUUID().slice(0, 8)}`;
       const correlation_id = `c-${randomUUID().slice(0, 8)}`;
       const events: Event[] = [];
@@ -2750,7 +2809,7 @@ export async function openSession(o: OpenSessionOptions): Promise<HarnessSession
           cacheRead: total.cacheRead - (usageBefore?.cacheRead ?? 0),
           cacheWrite: total.cacheWrite - (usageBefore?.cacheWrite ?? 0),
           totalTokens: total.totalTokens - (usageBefore?.totalTokens ?? 0),
-          cost: { total: total.cost.total - (usageBefore?.cost.total ?? 0) },
+          cost: deltaCost(total, usageBefore),
         };
         emit({ type: 'run.finished', payload: { status, driver: 'myos-harness', usage: usage ?? null } });
         currentRunId = undefined;
@@ -2969,7 +3028,7 @@ export async function openSession(o: OpenSessionOptions): Promise<HarnessSession
           cacheRead: total.cacheRead - (usageBefore?.cacheRead ?? 0),
           cacheWrite: total.cacheWrite - (usageBefore?.cacheWrite ?? 0),
           totalTokens: total.totalTokens - (usageBefore?.totalTokens ?? 0),
-          cost: { total: total.cost.total - (usageBefore?.cost.total ?? 0) },
+          cost: deltaCost(total, usageBefore),
         };
         emit({ type: 'run.finished', payload: { status, driver: 'myos-harness', usage: usage ?? null } });
         currentRunId = undefined;
@@ -3175,7 +3234,7 @@ export async function openSession(o: OpenSessionOptions): Promise<HarnessSession
         cacheRead: total.cacheRead - (usageBefore?.cacheRead ?? 0),
         cacheWrite: total.cacheWrite - (usageBefore?.cacheWrite ?? 0),
         totalTokens: total.totalTokens - (usageBefore?.totalTokens ?? 0),
-        cost: { total: total.cost.total - (usageBefore?.cost.total ?? 0) },
+        cost: deltaCost(total, usageBefore),
       };
       emit({ type: 'run.finished', payload: { status, driver: 'myos-harness', usage: usage ?? null } });
       currentRunId = undefined;
@@ -3196,7 +3255,7 @@ export async function openSession(o: OpenSessionOptions): Promise<HarnessSession
       const view: any = await conv.context(BACKGROUND_CONTEXT);
       const messages = [...(view?.messages ?? []), { role: 'user' as const, content: question }];
       // Direct model call, no durable submit: the answer returns to the caller and is never stored
-      const msg = await o.models.completeSimple(active, { messages } as any, opts.signal ? { signal: opts.signal } as any : undefined);
+      const msg = await routingModels(o.models).completeSimple(active, { messages } as any, opts.signal ? { signal: opts.signal } as any : undefined);
       return textOf(msg?.content).trim();
     },
 

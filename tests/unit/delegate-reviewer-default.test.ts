@@ -1,9 +1,10 @@
 /**
  * Shipped default profile reviewer routing (offline, faux provider):
- * a structured reviewer first dispatch without a per-item model routes to
- * the weak tier from profiles/default.yaml (never auto-upgraded to strong),
- * explicit overrides still win, custom profiles without a reviewer default
- * stay rejected, and the host runs a first reviewer child on weak.
+ * reviewer and review on both the structured and shorthand paths select
+ * the fixed physical nexus-codex/gpt-6.3-astra high from
+ * profiles/default.yaml, explicit overrides still win, custom profiles
+ * without a reviewer default stay rejected, and the host runs a first
+ * reviewer child on that fixed model.
  */
 import { test } from 'node:test';
 import assert from 'node:assert';
@@ -41,49 +42,86 @@ function textOfMessage(m: any): string {
     : '';
 }
 
-test('shipped default profile routes the first structured reviewer dispatch to weak', () => {
+test('shipped default profile routes reviewer and review to fixed Astra high on both paths', () => {
   const profile = loadDefaultProfile();
-  assert.equal(profile.roles?.reviewer?.model, 'weak');
-  assert.deepEqual(Object.keys(profile.roles ?? {}), ['reviewer'], 'only the reviewer default is shipped');
+  assert.equal(profile.roles?.reviewer?.model, 'nexus-codex/gpt-6.3-astra');
+  assert.equal(profile.roles?.reviewer?.thinking, 'high');
+  assert.equal(profile.roles?.review?.model, 'nexus-codex/gpt-6.3-astra');
+  assert.equal(profile.roles?.review?.thinking, 'high');
+  assert.deepEqual(Object.keys(profile.roles ?? {}).sort(), ['review', 'reviewer'], 'only the fixed reviewer defaults are shipped');
   assert.equal(validateProfile(profile).filter((p) => p.code === 'role').length, 0);
 
-  const resolved = resolveDelegateRoute({ role: 'reviewer' }, { profile });
-  assert.equal(resolved.ok, true, JSON.stringify(resolved));
-  if (resolved.ok) {
-    assert.equal(resolved.modelName, 'weak');
-    assert.equal(resolved.provider, profile.tiers.weak!.provider);
-    assert.equal(resolved.modelId, profile.tiers.weak!.model);
-    assert.notEqual(resolved.modelId, profile.tiers.strong!.model, 'reviewer must not auto-upgrade to strong');
-    // No role thinking is shipped, so the weak tier default thinking applies.
-    assert.equal(resolved.thinking, profile.tiers.weak!.thinking);
-  }
+  for (const role of ['reviewer', 'review']) {
+    const resolved = resolveDelegateRoute({ role }, { profile });
+    assert.equal(resolved.ok, true, JSON.stringify(resolved));
+    if (resolved.ok) {
+      // The physical binding name itself must survive resolution; it must
+      // not degrade to the 'strong' tier alias that happens to point at
+      // the same model in the shipped profile.
+      assert.equal(resolved.modelName, 'nexus-codex/gpt-6.3-astra');
+      assert.equal(resolved.provider, 'nexus-codex');
+      assert.equal(resolved.modelId, 'gpt-6.3-astra');
+      assert.equal(resolved.modelId, profile.tiers.strong!.model, 'fixed model is the same physical strong model');
+      assert.equal(resolved.thinking, 'high');
+      assert.notEqual(resolved.modelId, profile.tiers.weak!.model, 'review must not fall back to weak');
+    }
 
-  const rt = offlineRuntime(profile);
-  const request: DelegateRequest = { id: 'review', task: 'review the change', role: 'reviewer', structured: true };
-  assert.deepEqual(preflightDelegateRequests([request], rt), []);
-  const planned = planDelegateRequests([request], rt);
-  assert.deepEqual(planned.errors, []);
-  assert.equal(planned.plans[0]!.tier, 'weak');
-  assert.equal(planned.plans[0]!.ref?.modelName, 'weak');
+    const rt = offlineRuntime(profile);
+    const request: DelegateRequest = { id: 'review', task: 'review the change', role, structured: true };
+    assert.deepEqual(preflightDelegateRequests([request], rt), []);
+    const planned = planDelegateRequests([request], rt);
+    assert.deepEqual(planned.errors, []);
+    assert.equal(planned.plans[0]!.ref?.modelName, 'nexus-codex/gpt-6.3-astra');
+    assert.equal(planned.plans[0]!.ref?.provider, 'nexus-codex');
+    assert.equal(planned.plans[0]!.ref?.modelId, 'gpt-6.3-astra');
+    assert.equal(planned.plans[0]!.ref?.thinking, 'high');
+    // Tier is a coarse legacy label (strong only for the 'strong' alias);
+    // for a physical binding the provider/model fields above are authoritative.
+    assert.equal(planned.plans[0]!.tier, 'weak');
+
+    // Legacy shorthand (string task + role) selects the same fixed model.
+    const legacyRt: DelegateRuntime = {
+      models: undefined as never,
+      cwd: process.cwd(),
+      resolveTier: () => ({ provider: 'openrouter', modelId: 'meta/muse-ember:floor', thinking: 'max' }),
+      resolveRoute: (req) => resolveDelegateRoute(req, { profile }),
+    };
+    const legacy = planDelegateRequests([{ task: 'review the change', role }], legacyRt);
+    assert.deepEqual(legacy.errors, []);
+    assert.equal(legacy.plans[0]!.ref?.provider, 'nexus-codex');
+    assert.equal(legacy.plans[0]!.ref?.modelId, 'gpt-6.3-astra');
+    assert.equal(legacy.plans[0]!.ref?.thinking, 'high');
+  }
 });
 
 test('explicit model still wins and a custom profile without the reviewer default stays rejected', () => {
   const profile = loadDefaultProfile();
   // Explicit overrides keep winning over the shipped role default.
+  const weak = resolveDelegateRoute({ role: 'reviewer', model: 'weak' }, { profile });
+  assert.equal(weak.ok, true, JSON.stringify(weak));
+  if (weak.ok) assert.equal(weak.modelId, profile.tiers.weak!.model);
   const strong = resolveDelegateRoute({ role: 'reviewer', model: 'strong' }, { profile });
   assert.equal(strong.ok, true, JSON.stringify(strong));
-  if (strong.ok) assert.equal(strong.modelId, profile.tiers.strong!.model);
+  if (strong.ok) {
+    assert.equal(strong.modelName, 'strong');
+    assert.equal(strong.modelId, profile.tiers.strong!.model);
+  }
   const strongLow = resolveDelegateRoute({ role: 'reviewer', model: 'strong', thinking: 'low' }, { profile });
   assert.equal(strongLow.ok, true, JSON.stringify(strongLow));
   if (strongLow.ok) assert.equal(strongLow.thinking, 'low');
+  const reviewWeak = resolveDelegateRoute({ role: 'review', model: 'weak' }, { profile });
+  assert.equal(reviewWeak.ok, true, JSON.stringify(reviewWeak));
+  if (reviewWeak.ok) assert.equal(reviewWeak.modelId, profile.tiers.weak!.model);
 
   // A custom profile that does not ship the reviewer default is still
   // rejected instead of silently falling back to some tier.
   for (const custom of [{ ...profile, roles: undefined }, { ...profile, roles: {} }] as Profile[]) {
-    const missing = resolveDelegateRoute({ role: 'reviewer' }, { profile: custom });
-    assert.equal(missing.ok, false);
-    if (!missing.ok) assert.match(missing.error, /未配置默认模型/);
-    assert.ok(preflightDelegateRequests([{ id: 'r', task: 't', role: 'reviewer', structured: true }], offlineRuntime(custom)).length > 0);
+    for (const role of ['reviewer', 'review']) {
+      const missing = resolveDelegateRoute({ role }, { profile: custom });
+      assert.equal(missing.ok, false);
+      if (!missing.ok) assert.match(missing.error, /未配置默认模型/);
+      assert.ok(preflightDelegateRequests([{ id: 'r', task: 't', role, structured: true }], offlineRuntime(custom)).length > 0);
+    }
   }
   // Unknown roles and unconfigured models still fail closed.
   const unknown = resolveDelegateRoute({ role: 'ghost' }, { profile });
@@ -98,20 +136,24 @@ test('explicit model still wins and a custom profile without the reviewer defaul
     .some((e) => /未配置默认模型/.test(e)));
 });
 
-test('real host dispatches a first reviewer without an explicit model on weak', { timeout: 30_000 }, async () => {
+test('real host dispatches a first reviewer without an explicit model on fixed Astra', { timeout: 30_000 }, async () => {
   // Faux tiers with the same semantics as the shipped default: roles
-  // reviewer -> weak, so the host test proves the fixed first-dispatch path
-  // end to end (the shipped yaml itself is asserted in the tests above).
+  // reviewer/review -> fixed physical faux/strong-model high, so the host
+  // test proves the fixed first-dispatch path end to end (the shipped
+  // yaml itself is asserted in the tests above).
   const profile: Profile = {
     profile: 1,
     id: 'reviewer-default-host',
     tiers: {
       weak: { provider: 'faux', model: 'weak-model', thinking: 'low' },
-      strong: { provider: 'faux', model: 'strong-model', thinking: 'high' },
+      strong: { provider: 'faux', model: 'strong-model', thinking: 'high', thinkingLevels: ['off', 'low', 'medium', 'high'] },
       local: null,
     },
     judge: { provider: 'faux', model: 'strong-model' },
-    roles: { reviewer: { model: 'weak' } },
+    roles: {
+      reviewer: { model: 'faux/strong-model', thinking: 'high' },
+      review: { model: 'faux/strong-model', thinking: 'high' },
+    },
   };
   const dir = mkdtempSync(join(tmpdir(), 'delegate-reviewer-default-'));
   const home = join(dir, 'data');
@@ -158,7 +200,7 @@ test('real host dispatches a first reviewer without an explicit model on weak', 
     const r = await session.ask('review it');
     assert.equal(r.status, 'ok', r.error);
     assert.equal(r.answer, 'REVIEW_HOST_DONE');
-    assert.deepEqual(seenModels, ['weak-model'], 'reviewer child must run on weak, not strong');
+    assert.deepEqual(seenModels, ['strong-model'], 'reviewer child must run on the fixed physical model, not weak');
 
     const delegateResult = r.events.filter((e) => e.type === 'tool.result')
       .find((e) => (e.payload as any).name === 'delegate');
@@ -168,11 +210,11 @@ test('real host dispatches a first reviewer without an explicit model on weak', 
     assert.ok(delegateText.includes('REVIEW_VERDICT: PASS'));
     assert.equal(readDelegates(home).length, 1, 'exactly one reviewer child exists');
 
-    // The structured progress carries the reviewer child's actual weak model and verdict.
+    // The structured progress carries the reviewer child's actual fixed model and verdict.
     const reviewProgress = r.events.filter((e) => e.type === 'task.progress'
       && (e.payload as any).id === 'review');
     assert.ok(reviewProgress.some((e) => (e.payload as any).role === 'reviewer'
-      && (e.payload as any).model === 'faux/weak-model'
+      && (e.payload as any).model === 'faux/strong-model'
       && (e.payload as any).terminal === 'ok'
       && String((e.payload as any).text ?? '').includes('REVIEW_VERDICT: PASS')),
       JSON.stringify(reviewProgress.map((e) => e.payload)));

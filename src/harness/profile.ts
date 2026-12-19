@@ -29,10 +29,22 @@ export type ThinkingLevelName = typeof THINKING_LEVELS[number];
 /** Profile default for one structured delegate role: configured model name plus thinking level. */
 export interface RoleDefault {
   /** A configured model name: weak / strong / local or a key in profile.models */
-  model: string;
+  model?: string;
+  /** Optional route binding (policy route name); a concrete model wins over it with a shadowed-route diagnostic. */
+  route?: string;
   thinking?: ThinkingLevelName;
   /** Optional extra role instruction appended to the built-in role prompt */
   prompt?: string;
+}
+
+/** Optional profile routing settings: where the policy and ledger live, and how account aliases map to host registrations. */
+export interface ProfileRouting {
+  policyPath?: string;
+  statePath?: string;
+  /** Account alias -> host provider registration id (or { provider }). Same-provider aliases must map to distinct registrations. */
+  accounts?: Record<string, string | { provider: string }>;
+  /** Tier -> route name, used when no role/recipe route binds. */
+  tierRoutes?: Partial<Record<Tier, string>>;
 }
 
 export interface Profile {
@@ -47,6 +59,8 @@ export interface Profile {
   judge_calibrate?: ModelRef;
   /** Optional role defaults for structured delegate items: role -> configured model + thinking level */
   roles?: Record<string, RoleDefault>;
+  /** Optional model routing bindings (opt-in; absent means no routing behavior at all) */
+  routing?: ProfileRouting;
 }
 
 /** Model family: used only by the "judge must differ from the agent" check; heuristic, not authoritative */
@@ -94,16 +108,44 @@ export function validateProfile(p: Profile): ProfileProblem[] {
           out.push({ code: 'role', message: `角色 ${role} 的配置无效` });
           continue;
         }
+        if (def.route !== undefined && (typeof def.route !== 'string' || !def.route.trim())) {
+          out.push({ code: 'role', message: `角色 ${role} 的 route 无效` });
+        }
         if (typeof def.model !== 'string' || !def.model.trim()) {
-          out.push({ code: 'role', message: `角色 ${role} 缺少 model` });
+          if (!def.route?.trim()) out.push({ code: 'role', message: `角色 ${role} 缺少 model` });
         } else if (!resolveConfiguredModel(p, def.model)) {
           out.push({ code: 'role', message: `角色 ${role} 使用了未配置的模型：${def.model}` });
+        }
+        if (def.model?.trim() && def.route?.trim()) {
+          out.push({ code: 'shadowed-route', message: `角色 ${role} 同时配置了 model 与 route：具体模型胜出，route ${def.route} 被遮蔽（shadowed-route）`, severity: 'warn' });
         }
         if (def.thinking !== undefined && !THINKING_LEVELS.includes(def.thinking)) {
           out.push({ code: 'role', message: `角色 ${role} 的 thinking 无效：${String(def.thinking)}` });
         }
         if (def.prompt !== undefined && typeof def.prompt !== 'string') {
           out.push({ code: 'role', message: `角色 ${role} 的 prompt 必须是字符串` });
+        }
+      }
+    }
+  }
+  if (p.routing !== undefined) {
+    const r: any = p.routing;
+    if (!r || typeof r !== 'object' || Array.isArray(r)) {
+      out.push({ code: 'routing', message: 'routing 必须是映射' });
+    } else {
+      if (r.policyPath !== undefined && typeof r.policyPath !== 'string') out.push({ code: 'routing', message: 'routing.policyPath 必须是字符串' });
+      if (r.statePath !== undefined && typeof r.statePath !== 'string') out.push({ code: 'routing', message: 'routing.statePath 必须是字符串' });
+      if (r.accounts !== undefined) {
+        if (!r.accounts || typeof r.accounts !== 'object' || Array.isArray(r.accounts)) out.push({ code: 'routing', message: 'routing.accounts 必须是映射' });
+        else for (const [alias, v] of Object.entries(r.accounts)) {
+          const ok = typeof v === 'string' && (v as string).trim() || (v && typeof v === 'object' && typeof (v as any).provider === 'string');
+          if (!ok) out.push({ code: 'routing', message: `routing.accounts.${alias} 无效` });
+        }
+      }
+      if (r.tierRoutes !== undefined) {
+        if (!r.tierRoutes || typeof r.tierRoutes !== 'object' || Array.isArray(r.tierRoutes)) out.push({ code: 'routing', message: 'routing.tierRoutes 必须是映射' });
+        else for (const [tier, v] of Object.entries(r.tierRoutes)) {
+          if (!['weak', 'strong', 'local'].includes(tier) || typeof v !== 'string' || !(v as string).trim()) out.push({ code: 'routing', message: `routing.tierRoutes.${tier} 无效` });
         }
       }
     }
@@ -173,6 +215,17 @@ export function listModelNames(p: Profile): { name: string; ref: ModelRef; kind:
   if (p.judge) out.push({ name: 'judge', ref: p.judge, kind: 'role' });
   if (p.judge_calibrate) out.push({ name: 'judge_calibrate', ref: p.judge_calibrate, kind: 'role' });
   return out;
+}
+
+/** True when a configured model name is an explicit physical `provider/model`
+ * binding (direct form) rather than a tier alias or named-model alias. The
+ * kind comes from resolveModelName, so a named alias whose key contains a
+ * slash (profile.models['team/worker']) is not physical. Only such direct
+ * bindings are shielded from the implicit tier peak/valley route; an
+ * unconfigured direct name is still physical and must fail closed via
+ * resolveConfiguredModel. */
+export function isPhysicalModelName(p: Profile, name: string | undefined): boolean {
+  return resolveModelName(p, name ?? '')?.kind === 'direct';
 }
 
 export function resolveTier(p: Profile, tier: Tier): ModelRef {

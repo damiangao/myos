@@ -15,6 +15,8 @@ import {
 import { int, obj, str } from '@earendil-works/pi-schema';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { recordDelegate } from './home.ts';
+import { loadPolicy } from '../route-core/index.ts';
+import { createGovernorForPolicy, unregisterRoutingBinding, estimateCostFromDecision, providerReportedCost } from './routing.ts';
 import { enterDelegateChildIdentity, exitDelegateChildIdentity } from './delegate-identity.ts';
 import type { TaskTerminal } from './stream.ts';
 
@@ -183,6 +185,11 @@ export interface BackgroundDelegateInput {
   modelName: string;
   thinking: string;
   route: string;
+  /** Original routing decision for routed background children. */
+  decision?: import('./routing.ts').RoutingDecisionMeta;
+  /** Policy/ledger paths so the background task can reconstruct the governor. */
+  policyPath?: string;
+  statePath?: string;
   createdAt: number;
   /** Absolute wall-clock hard deadline; 0 keeps legacy no-deadline behavior. */
   deadlineAt?: number;
@@ -210,8 +217,11 @@ export interface BackgroundDelegateResult {
   text?: string;
   error?: string;
   cost?: number;
+  cost_estimated?: number;
+  cost_source?: string;
   usage?: unknown;
   model?: string;
+  decision?: import('./routing.ts').RoutingDecisionMeta;
 }
 
 export type BackgroundProgressEntry = {
@@ -264,6 +274,7 @@ export type BackgroundJobState = {
   error: string;
   notice: string;
   cost?: number;
+  decision?: Record<string, any>;
   notificationEntryId?: number;
 };
 
@@ -397,20 +408,43 @@ export function assistantAnswerProblem(last: any, text: string): string | undefi
   return undefined;
 }
 
-async function usageFor(runtime: any, childConversationId: number, context: any): Promise<{ usage?: any; cost?: number }> {
+async function usageFor(runtime: any, childConversationId: number, context: any): Promise<{ usage?: any; cost?: number; costSource?: 'provider' | 'estimated' | 'unknown'; costEstimated?: number }> {
   try {
     const state: any = await runtime.snapshot(UsageDoc as any, childConversationId as any, context);
     if (!state) return {};
-    const total: any = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } };
+    const total: any = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0, totalFromProvider: false } };
+    let hasCost = false;
+    let providerSeen = false;
+    let estimatedSeen = false;
+    let providerTotal = 0;
     for (const bucket of [state.models ?? {}, state.tools ?? {}]) {
       for (const u of Object.values(bucket) as any[]) {
         total.input += u?.input ?? 0; total.output += u?.output ?? 0;
         total.cacheRead += u?.cacheRead ?? 0; total.cacheWrite += u?.cacheWrite ?? 0;
-        total.cost.total += u?.cost?.total ?? 0;
+        total.totalTokens += u?.totalTokens ?? ((u?.input ?? 0) + (u?.output ?? 0) + (u?.cacheRead ?? 0) + (u?.cacheWrite ?? 0));
+        const c = u?.cost?.total;
+        if (typeof c === 'number' && Number.isFinite(c)) {
+          hasCost = true;
+          total.cost.total += c;
+          if (u?.cost?.totalFromProvider === true) { providerSeen = true; providerTotal += c; }
+          else estimatedSeen = true;
+        }
       }
     }
-    total.totalTokens = total.input + total.output + total.cacheRead + total.cacheWrite;
-    return { usage: total, cost: total.cost.total };
+    if (!hasCost) {
+      delete total.cost.total;
+      delete total.cost.totalFromProvider;
+      total.totalTokens = total.totalTokens || (total.input + total.output + total.cacheRead + total.cacheWrite);
+      return { usage: total, costSource: 'unknown' as const };
+    }
+    total.cost.totalFromProvider = providerSeen && !estimatedSeen;
+    if (providerSeen && estimatedSeen) {
+      total.cost.providerTotal = providerTotal;
+      total.cost.estimatedTotal = total.cost.total - providerTotal;
+    }
+    total.totalTokens = total.totalTokens || (total.input + total.output + total.cacheRead + total.cacheWrite);
+    const cost = total.cost.totalFromProvider ? providerTotal : total.cost.total;
+    return { usage: total, cost, costSource: total.cost.totalFromProvider ? 'provider' as const : 'estimated' as const };
   } catch {
     return {};
   }
@@ -457,6 +491,8 @@ interface TerminalExtras {
   text?: string;
   error?: string;
   cost?: number;
+  cost_estimated?: number;
+  cost_source?: string;
   usage?: unknown;
   model?: string;
 }
@@ -475,6 +511,11 @@ async function commitTerminal(
   // The child turn is over once its terminal state commits; release the
   // delegate-child mark (a no-op when this job never entered one).
   exitDelegateChildIdentity(input.jobId);
+  unregisterBackgroundRoutingBinding(input.jobId);
+  // Confirmed-unsent lease compensation for terminal paths that never
+  // dispatched (fail-closed submit, cancel before first send, submission
+  // failures): releases only undispatched leases; sent claims stay.
+  releaseBackgroundFirstLease(input);
   const notice = backgroundNoticeText(input, status, extras.text, extras.error);
   const durableTaskId = Number(runtime.taskId);
   let result!: BackgroundDelegateResult;
@@ -523,8 +564,11 @@ async function commitTerminal(
       ...(extras.text !== undefined ? { text: extras.text } : {}),
       ...(extras.error !== undefined ? { error: extras.error } : {}),
       ...(extras.cost !== undefined ? { cost: extras.cost } : {}),
+      ...(extras.cost_estimated !== undefined ? { cost_estimated: extras.cost_estimated } : {}),
+      ...(extras.cost_source !== undefined ? { cost_source: extras.cost_source } : {}),
       ...(extras.usage !== undefined ? { usage: extras.usage } : {}),
       ...(extras.model !== undefined ? { model: extras.model } : {}),
+      ...(input.decision ? { decision: input.decision } : {}),
     };
     doc.status = status;
     doc.phase = 'done';
@@ -537,6 +581,7 @@ async function commitTerminal(
     if (extras.text !== undefined) doc.resultText = extras.text;
     if (extras.error !== undefined) doc.error = extras.error;
     if (extras.cost !== undefined) doc.cost = extras.cost;
+    if (input.decision) doc.decision = input.decision;
     const outcome = status === 'ok'
       ? { status: 'completed' as const, result }
       : status === 'aborted'
@@ -546,6 +591,48 @@ async function commitTerminal(
   }, context);
   notifyBackgroundReporter(input.parentHome, input.parentConversationId, { kind: 'terminal', input, result });
   return result;
+}
+
+/** Live routing bindings for background jobs, keyed by job id. */
+const backgroundRoutingBindings = new Map<string, any>();
+
+export function registerBackgroundRoutingBinding(input: BackgroundDelegateInput): boolean {
+  if (!input.decision?.limit) return true;
+  // Limited background routes are refused (fail-closed), never registered.
+  // The durable submit/finalize phases cannot establish a per-generation
+  // ALS scope for sends that run later on the harness loop, so no binding
+  // can prove which job a send belongs to: two jobs sharing provider/model
+  // would count against each other (or pass through uncounted after a
+  // restart). Refusing before submit keeps every limited background send
+  // from being dispatched unguarded; foreground and recipe limited routes
+  // (which do run inside a durable ALS scope) are unaffected.
+  return false;
+}
+
+/** Release a background first-request lease that was never dispatched.
+ * Reopens the ledger from persisted paths when available; a dispatched
+ * claim is never freed (the governor refuses those releases). */
+export function releaseBackgroundFirstLease(input: BackgroundDelegateInput): void {
+  const firstRequestId = input.decision?.firstRequestId;
+  if (!firstRequestId || !input.policyPath || !input.statePath) return;
+  try {
+    const policy = loadPolicy(input.policyPath);
+    const governor = createGovernorForPolicy(policy, input.statePath);
+    try {
+      governor.settle(`res-${firstRequestId}`, { status: 'unsent' });
+    } finally {
+      try { governor.close(); } catch { /* close is best effort */ }
+    }
+  } catch { /* lease expiry is the backstop */ }
+}
+
+export function unregisterBackgroundRoutingBinding(jobId: string): void {
+  const binding = backgroundRoutingBindings.get(jobId);
+  if (binding) {
+    unregisterRoutingBinding(binding);
+    backgroundRoutingBindings.delete(jobId);
+    try { binding.governor?.close?.(); } catch { /* close is best effort */ }
+  }
 }
 
 async function resolveChildConversationId(runtime: any, input: BackgroundDelegateInput, context: any): Promise<number> {
@@ -601,6 +688,17 @@ export const BackgroundDelegateTask = defineTask<BackgroundDelegateInput, { phas
           parentSessionId: input.parentSessionId,
           parentConvId: input.parentConversationId,
         });
+        // Limited background routes are refused before submit (fail-closed):
+        // the harness-loop child turn cannot carry a per-job ALS guard, so
+        // dispatching would be uncounted or cross-counted. Unlimited
+        // background children are unaffected.
+        if (!registerBackgroundRoutingBinding(input)) {
+          await commitTerminal(runtime, effective, 'failed', {
+            error: '有限额 background route 已拒绝（后台子会话无法建立 per-request 配额守卫，未投递）',
+            model: input.route,
+          }, context);
+          return;
+        }
         // Mark the child until its terminal commit: the child turn (and
         // any guided follow-up) runs on the harness loop between the
         // submit and finalize phases, in this same process.
@@ -635,6 +733,17 @@ export const BackgroundDelegateTask = defineTask<BackgroundDelegateInput, { phas
     },
     finalize: async (task: any, runtime: any, context: any) => {
       const base = task.input as BackgroundDelegateInput;
+      // Recovery guard (restart into finalize): a persisted limited job
+      // must never be finalized as if its child turn had been guarded.
+      // Refuse terminally with zero new sends; completed limited work
+      // stays terminal in its own record, this only blocks resuming.
+      if (!registerBackgroundRoutingBinding(base)) {
+        await commitTerminal(runtime, base, 'failed', {
+          error: '有限额 background route 已拒绝（后台子会话无法建立 per-request 配额守卫，未投递）',
+          model: base.route,
+        }, context);
+        return;
+      }
       const childId = await resolveChildConversationId(runtime, base, context);
       const input: BackgroundDelegateInput = { ...base, childConversationId: childId || base.childConversationId };
       const signal: any = await runtime.readSignal(SubmissionSettled, 'child-settled', context).catch(() => undefined);
@@ -648,10 +757,11 @@ export const BackgroundDelegateTask = defineTask<BackgroundDelegateInput, { phas
             const childConv = childId ? await runtime.conversation(childId as any, context) : undefined;
             await childConv?.abort(context).catch(() => {});
           } catch { /* aborting the child must not block the timeout terminal */ }
-          const { usage, cost } = await usageFor(runtime, input.childConversationId, context);
+          const { usage, cost, costSource } = await usageFor(runtime, input.childConversationId, context);
           await commitTerminal(runtime, input, 'timeout', {
             error: `超过子任务硬时限（${deadlineAt - Number(input.createdAt || 0)}ms 配置）已停止，不自动重启`,
             ...(cost !== undefined ? { cost } : {}),
+            ...(costSource !== undefined ? { cost_source: costSource } : {}),
             ...(usage !== undefined ? { usage } : {}),
           }, context);
           return;
@@ -661,10 +771,12 @@ export const BackgroundDelegateTask = defineTask<BackgroundDelegateInput, { phas
       }
       let usage: any;
       let cost: number | undefined;
+      let costSource: 'provider' | 'estimated' | 'unknown' | undefined;
       const refreshUsage = async () => {
         const u = await usageFor(runtime, input.childConversationId, context);
         usage = u.usage;
         cost = u.cost;
+        costSource = u.costSource;
       };
       await refreshUsage();
       if (settled.status !== 'done' || settled.answer === undefined) {
@@ -679,6 +791,7 @@ export const BackgroundDelegateTask = defineTask<BackgroundDelegateInput, { phas
         await commitTerminal(runtime, input, terminal, {
           error: `子任务未完成：${error}`,
           ...(cost !== undefined ? { cost } : {}),
+          ...(costSource !== undefined ? { cost_source: costSource } : {}),
           ...(usage !== undefined ? { usage } : {}),
         }, context);
         return;
@@ -716,11 +829,12 @@ export const BackgroundDelegateTask = defineTask<BackgroundDelegateInput, { phas
         return false;
       };
       if (await waitForChildIdle()) {
-        const { usage: timeoutUsage, cost: timeoutCost } = await usageFor(runtime, input.childConversationId, context);
+        const { usage: timeoutUsage, cost: timeoutCost, costSource: timeoutSource } = await usageFor(runtime, input.childConversationId, context);
         const deadlineAt = Number(input.deadlineAt ?? 0);
         await commitTerminal(runtime, input, 'timeout', {
           error: `超过子任务硬时限（${deadlineAt - Number(input.createdAt || 0)}ms 配置）已停止，不自动重启`,
           ...(timeoutCost !== undefined ? { cost: timeoutCost } : {}),
+          ...(timeoutSource !== undefined ? { cost_source: timeoutSource } : {}),
           ...(timeoutUsage !== undefined ? { usage: timeoutUsage } : {}),
         }, context);
         return;
@@ -854,6 +968,12 @@ export const BackgroundDelegateTask = defineTask<BackgroundDelegateInput, { phas
             },
           });
           resultRef.notificationEntryId = Number(entry.id);
+          const decisionEstimate = usage !== undefined && input.decision ? estimateCostFromDecision(usage, input.decision) : undefined;
+          const providerCost = usage !== undefined ? providerReportedCost(usage) : undefined;
+          // Preserve the full aggregate from the ledger (provider plus
+          // estimated portions); a decision estimate only fills in when
+          // the ledger has no cost at all, never replaces the aggregate.
+          const bestCost = cost ?? providerCost ?? decisionEstimate;
           result = {
             jobId: input.jobId,
             durableTaskId,
@@ -868,9 +988,11 @@ export const BackgroundDelegateTask = defineTask<BackgroundDelegateInput, { phas
             resultRef,
             notice,
             text,
-            ...(cost !== undefined ? { cost } : {}),
+            ...(bestCost !== undefined ? { cost: bestCost } : {}),
+            ...(usage !== undefined && input.decision ? { cost_estimated: decisionEstimate, cost_source: providerCost !== undefined ? 'provider' : decisionEstimate !== undefined || cost !== undefined ? 'estimated' : 'unknown' } : costSource !== undefined && usage !== undefined ? { cost_source: costSource } : {}),
             ...(usage !== undefined ? { usage } : {}),
             model: input.route,
+            ...(input.decision ? { decision: input.decision } : {}),
           };
           doc.status = 'ok';
           doc.phase = 'done';
@@ -881,18 +1003,20 @@ export const BackgroundDelegateTask = defineTask<BackgroundDelegateInput, { phas
           doc.notificationEntryId = Number(entry.id);
           closePendingHandoffs(doc, now);
           doc.resultText = text;
-          if (cost !== undefined) doc.cost = cost;
+          if (bestCost !== undefined) doc.cost = bestCost;
+          if (input.decision) doc.decision = input.decision;
           return { status: 'terminal' as const, outcome: { status: 'completed' as const, result } };
         }, context);
         if (guidePending) {
           if (guideAttempt >= 3) {
             guideFailure = { seq: guidePendingSeq, terminal: 'failed', error: '引导提交未完成（等待后仍未进入终态）' };
           } else if (await waitForChildIdle()) {
-            const { usage: pendingUsage, cost: pendingCost } = await usageFor(runtime, input.childConversationId, context);
+            const { usage: pendingUsage, cost: pendingCost, costSource: pendingSource } = await usageFor(runtime, input.childConversationId, context);
             const deadlineAt = Number(input.deadlineAt ?? 0);
             await commitTerminal(runtime, input, 'timeout', {
               error: `超过子任务硬时限（${deadlineAt - Number(input.createdAt || 0)}ms 配置）已停止，不自动重启`,
               ...(pendingCost !== undefined ? { cost: pendingCost } : {}),
+              ...(pendingSource !== undefined ? { cost_source: pendingSource } : {}),
               ...(pendingUsage !== undefined ? { usage: pendingUsage } : {}),
             }, context);
             return;
@@ -908,6 +1032,7 @@ export const BackgroundDelegateTask = defineTask<BackgroundDelegateInput, { phas
             // instead of looking like an unbound failure.
             ...(guideFailure.answerEntryId !== undefined ? { answerEntryId: guideFailure.answerEntryId } : {}),
             ...(cost !== undefined ? { cost } : {}),
+            ...(costSource !== undefined ? { cost_source: costSource } : {}),
             ...(usage !== undefined ? { usage } : {}),
           }, context);
           return;
@@ -916,6 +1041,7 @@ export const BackgroundDelegateTask = defineTask<BackgroundDelegateInput, { phas
           await commitTerminal(runtime, input, 'failed', {
             error: `子任务回答未计为完成：${answerProblem}`, answerEntryId,
             ...(cost !== undefined ? { cost } : {}),
+            ...(costSource !== undefined ? { cost_source: costSource } : {}),
             ...(usage !== undefined ? { usage } : {}),
           }, context);
           return;
@@ -924,11 +1050,15 @@ export const BackgroundDelegateTask = defineTask<BackgroundDelegateInput, { phas
           await commitTerminal(runtime, input, 'failed', {
             error: '子任务结论无法读取', answerEntryId,
             ...(cost !== undefined ? { cost } : {}),
+            ...(costSource !== undefined ? { cost_source: costSource } : {}),
             ...(usage !== undefined ? { usage } : {}),
           }, context);
           return;
         }
         exitDelegateChildIdentity(input.jobId);
+        // Success path must also release the guard registration.
+        unregisterBackgroundRoutingBinding(input.jobId);
+        releaseBackgroundFirstLease(input);
         notifyBackgroundReporter(input.parentHome, input.parentConversationId, { kind: 'terminal', input, result });
         return;
       }
@@ -945,10 +1075,11 @@ export const BackgroundDelegateTask = defineTask<BackgroundDelegateInput, { phas
       const childConv = childId ? await runtime.conversation(childId as any, context) : undefined;
       await childConv?.abort(context).catch(() => {});
     } catch { /* aborting the child must not block the terminal commit */ }
-    const { usage, cost } = childId ? await usageFor(runtime, input.childConversationId, context) : {};
+    const { usage, cost, costSource } = childId ? await usageFor(runtime, input.childConversationId, context) : {};
     await commitTerminal(runtime, input, 'aborted', {
       error: '已取消',
       ...(cost !== undefined ? { cost } : {}),
+      ...(costSource !== undefined ? { cost_source: costSource } : {}),
       ...(usage !== undefined ? { usage } : {}),
     }, context);
   },
